@@ -68,6 +68,14 @@ and the next array access faulted. The entry point is now answered by HLE
   defines (metadata, then `RefCountBits(0, 2)` for stack objects and the
   immortal bits for static objects) instead of only recording arc-table
   bookkeeping.
+- **`swift_arrayDestroy`** (`_swift_arrayDestroy`, the next call from
+  `print+0x18c`): after `swift_setDeallocating` the compiler destroys the one
+  `Any` element of the stack-promoted array literal. The handler follows
+  `Array.cpp`: validate the element metadata, read its value witness table
+  (POD flag at +0x50, stride at +0x48, `destroy` at +0x08) and call the
+  `destroy` witness per element. `Any`'s metadata is a missing-symbol
+  trampoline here, so that element is skipped with a one-time log - the same
+  leak-instead-of-corruption trade the no-op retain/release already imply.
 
 ## Round 62 — compact-unwind frame fix and unwind diagnostics
 

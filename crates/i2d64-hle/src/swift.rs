@@ -999,6 +999,111 @@ pub fn s_swift_array_init_take(_env: &mut Environment, regs: &mut Regs) {
     s_swift_array_init_copy(_env, regs);
 }
 
+/// Value-witness table offsets used by the array runtime (64-bit ABI).
+const SWIFT_VWT_DESTROY_OFFSET: GuestUSize = 0x08;
+const SWIFT_VWT_STRIDE_OFFSET: GuestUSize = 0x48;
+const SWIFT_VWT_FLAGS_OFFSET: GuestUSize = 0x50;
+/// `ValueWitnessFlags::IsNonPOD` (set means the type needs destruction).
+const SWIFT_VWT_IS_NON_POD: u32 = 0x0001_0000;
+
+/// Is a value witness table's `flags` word for a POD type? The flag has
+/// inverted polarity: `IsNonPOD` set means destruction is required.
+fn swift_vwt_is_pod(flags: u32) -> bool {
+    flags & SWIFT_VWT_IS_NON_POD == 0
+}
+
+/// How `swift_arrayDestroy` should destroy elements of a type.
+enum SwiftElementDestroy {
+    /// POD: elements hold no references and need no destruction.
+    Pod,
+    /// Call the metadata's `destroy` witness for each element.
+    Witness {
+        function: GuestUSize,
+        stride: GuestUSize,
+    },
+    /// The metadata is an HLE dummy block or a missing-symbol trampoline
+    /// (stdlib metadata is not materialized here), so the real witness
+    /// cannot be read.
+    Unavailable,
+}
+
+/// Resolve the element type's value witness table.
+fn swift_element_destroy(env: &Environment, element_type: GuestUSize) -> SwiftElementDestroy {
+    if element_type < 0x1000
+        || env.host_stub_index(element_type).is_some()
+        || !env.memory.is_mapped(element_type - 8, 16)
+    {
+        return SwiftElementDestroy::Unavailable;
+    }
+    // SAFETY: the mapped range covers metadata[-1] (the VWT pointer) and the
+    // metadata word itself.
+    let vwt = unsafe { crate::guest_read_u64(element_type - 8) };
+    if vwt == 0 || env.host_stub_index(vwt).is_some() || env.memory.region_containing(vwt).is_none()
+    {
+        return SwiftElementDestroy::Unavailable;
+    }
+    // SAFETY: the VWT lives in guest memory; read the layout words.
+    let flags = unsafe { crate::guest_read_u32(vwt + SWIFT_VWT_FLAGS_OFFSET) };
+    if swift_vwt_is_pod(flags) {
+        return SwiftElementDestroy::Pod;
+    }
+    let function = unsafe { crate::guest_read_u64(vwt + SWIFT_VWT_DESTROY_OFFSET) };
+    if function < 0x10000 || env.host_stub_index(function).is_some() {
+        return SwiftElementDestroy::Unavailable;
+    }
+    let executable = env
+        .memory
+        .region_containing(function)
+        .is_some_and(|region| region.prot & i2d64_core::memory::PROT_EXEC != 0);
+    if !executable {
+        return SwiftElementDestroy::Unavailable;
+    }
+    let stride = unsafe { crate::guest_read_u64(vwt + SWIFT_VWT_STRIDE_OFFSET) };
+    if stride == 0 || stride > 1 << 24 {
+        return SwiftElementDestroy::Unavailable;
+    }
+    SwiftElementDestroy::Witness { function, stride }
+}
+
+/// `swift_arrayDestroy(begin, count, elementType)`: destroy `count` values of
+/// the element type starting at `begin`.
+///
+/// The runtime reads the element metadata's value witness table and calls its
+/// `destroy` witness per element (POD types need nothing). The element
+/// metadata of a stdlib type is a missing-symbol trampoline in an HLE session
+/// and cannot be walked. Since `swift_release` / `swift_bridgeObjectRelease`
+/// are no-ops here, skipping destruction of such elements leaks rather than
+/// corrupts, consistent with the rest of the ARC emulation.
+pub fn s_swift_array_destroy(env: &mut Environment, regs: &mut Regs) {
+    let begin = regs.arg_int(0);
+    let count = regs.arg_int(1);
+    let element_type = regs.arg_int(2);
+    if begin != 0 && count != 0 {
+        match swift_element_destroy(env, element_type) {
+            SwiftElementDestroy::Pod => {}
+            SwiftElementDestroy::Witness { function, stride } => {
+                let stack_top = env.threads.current_stack_top();
+                for index in 0..count {
+                    let element = begin.wrapping_add(index.wrapping_mul(stride));
+                    let mut call = Regs::new();
+                    // `destroy(T *object, witness_t *self)`.
+                    call.x[0] = element;
+                    call.x[1] = element_type;
+                    if i2d64_core::abi::call_guest_function(env, function, &mut call, &[], stack_top)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            SwiftElementDestroy::Unavailable => i2d64_log::log_once!(
+                "[swift] swift_arrayDestroy: element metadata {element_type:#x} is not a materialized Swift metadata record; skipping element destruction"
+            ),
+        }
+    }
+    regs.set_ret_int(0);
+}
+
 // ---------------------------------------------------------------------------
 // Swift String / Array value layout.
 //
@@ -2066,6 +2171,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("swift_arrayInitWithCopy", s_swift_array_init_copy));
     table.push(("swift_arrayInitWithTakeFrontToBack", s_swift_array_init_take));
     table.push(("swift_arrayInitWithTakeBackToFront", s_swift_array_init_take));
+    table.push(("swift_arrayDestroy", s_swift_array_destroy));
 }
 
 // ---------------------------------------------------------------------------
@@ -2994,5 +3100,47 @@ mod tests {
         let mut env = Environment::new(Settings::default());
         crate::register_all(&mut env);
         assert!(env.dyld.lookup("_swift_setDeallocating").is_some());
+    }
+
+    // ---- Array destruction --------------------------------------------------
+
+    #[test]
+    fn array_destroy_skips_unmaterialized_element_metadata() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let elements = guest_malloc(32).to_bits();
+        unsafe { crate::guest_write_u64(elements, 0x1122_3344_5566_7788) };
+        // `Any`'s metadata is a missing-symbol trampoline in an HLE session;
+        // the handler must skip destruction rather than read through it.
+        let mut regs = Regs::new();
+        regs.x[0] = elements;
+        regs.x[1] = 1;
+        regs.x[2] = dummy_for(b"yp");
+        s_swift_array_destroy(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(elements) },
+            0x1122_3344_5566_7788,
+            "skipping destruction leaves the element bytes alone"
+        );
+        // Zero count is a no-op even with a null metadata pointer.
+        let mut regs = Regs::new();
+        regs.x[1] = 0;
+        s_swift_array_destroy(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn value_witness_flags_use_inverted_pod_polarity() {
+        assert!(swift_vwt_is_pod(0));
+        assert!(swift_vwt_is_pod(0x7), "alignment mask only");
+        assert!(!swift_vwt_is_pod(SWIFT_VWT_IS_NON_POD));
+    }
+
+    #[test]
+    fn the_array_destroy_symbol_is_registered() {
+        let mut env = Environment::new(Settings::default());
+        crate::register_all(&mut env);
+        assert!(env.dyld.lookup("_swift_arrayDestroy").is_some());
     }
 }

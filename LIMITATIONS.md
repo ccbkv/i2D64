@@ -129,6 +129,13 @@ clearly — nothing silently fakes success (unless the opt-in
   immortal refcounts) that the guest's inlined reference-count code reads.
   The deinit body itself and `swift_deallocObject` are separate symbols; the
   emulator never frees Swift heap storage.
+- `swift_arrayDestroy` is implemented: for a materialized guest element
+  metadata it reads the value witness table (POD check, stride, `destroy`
+  witness) and calls the `destroy` witness per element, as `Array.cpp` does.
+  Stdlib element metadata is a missing-symbol trampoline in an HLE session
+  (e.g. the `[Any]` in `ellekit.print`), so destruction of those elements is
+  skipped with a one-time log; because retain/release are no-ops here that
+  leaks rather than corrupts.
 - Any other `$s...` symbol still stops the run as unimplemented.
 
 ## C++ runtime
