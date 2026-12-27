@@ -72,6 +72,20 @@ clearly — nothing silently fakes success (unless the opt-in
 - `Hasher.finalize()` and `Hasher.combine(_:)` follow the stdlib schedule, but
   `String.append` of more than seven bytes hits the multi-byte `_TailBuffer`
   path, which is not modelled; shorter appends are.
+- `StringProtocol.components(separatedBy:)` (`$sSy10FoundationE10components11separatedBy...`,
+  the entry point `ellekit.print` calls) is implemented, together with the
+  frozen value layouts it needs (`crates/i2d64-hle/src/swift.rs`). Swift
+  `String` values are read from the small, immortal tail-allocated, native
+  tail-allocated and NSString-bridged forms; strings produced by HLE are small
+  or immortal tail-allocated values. Results are built as native
+  `_ContiguousArrayStorage<String>` (count at +16, `(capacity << 1)` at +24,
+  elements at +32) whose class metadata word is a stable dummy block. The
+  emulator never runs Swift deinit, so the produced storage is not freed.
+- Shared (non-bridged) string storage and UTF-16 foreign strings are not
+  modelled. A call whose `self` or separator is not a `String` (a cached
+  generic value, a `Substring`) logs a warning and answers with a valid empty
+  array (or treats an unreadable separator as empty) instead of misreading the
+  value.
 - Any other `$s...` symbol still stops the run as unimplemented.
 
 ## C++ runtime

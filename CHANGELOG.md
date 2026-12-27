@@ -1,3 +1,29 @@
+## Round 63 — Swift String values and `StringProtocol.components(separatedBy:)`
+
+BiliBili 8.89.0 with the BiliBiliMD/ElleKit tweaks crashed on start-up with
+`Unimplemented symbol missing:_$sSy10FoundationE10components11separatedBy...`
+called from `ellekit.print`. The auto-stub returned 0 for the `[String]` result
+and the next array access faulted. The entry point is now answered by HLE
+(`crates/i2d64-hle/src/swift.rs`).
+
+- **Swift generic ABI**: `components<A: StringProtocol>(separatedBy:)` takes
+  `&separatedBy` in x0, then the implicit generic arguments (`Self` and `A`
+  metadata, then their `StringProtocol` witness tables), and finally the
+  indirect `self` in x20 - the Swift self register - because an indirect
+  self parameter is passed as the context, not as x0. The `[String]` result is
+  a single direct pointer in x0. The crash report's register dump shows
+  exactly that shape (x20 = stack address, x1 = x2, x3 = x4).
+- **Swift `String`/`Array` layouts**: small strings, immortal tail-allocated
+  strings (literals), native tail-allocated strings and NSString-bridged
+  strings are decoded. Splitting keeps empty components like
+  `NSString.componentsSeparatedByString:` and the Foundation overlay; an empty
+  separator yields the receiver as one component. Results use the small or
+  immortal tail-allocated String form and a native
+  `_ContiguousArrayStorage<String>` (count at +16, `(capacity << 1)` at +24,
+  elements at +32), so the app's inlined `Array` code reads them natively.
+- **Unit tests** cover both String forms, splitting edge cases, the x20 self
+  register, allocation failure fallbacks and symbol registration.
+
 ## Round 62 — compact-unwind frame fix and unwind diagnostics
 
 Crash logs from Angry Birds Star Wars II showed the guest C++ exception

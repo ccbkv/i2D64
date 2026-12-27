@@ -948,6 +948,314 @@ pub fn s_swift_array_init_take(_env: &mut Environment, regs: &mut Regs) {
     s_swift_array_init_copy(_env, regs);
 }
 
+// ---------------------------------------------------------------------------
+// Swift String / Array value layout.
+//
+// libswiftCore and the Swift Foundation overlay are routed to HLE, so an
+// entry point such as `StringProtocol.components(separatedBy:)` has to be
+// answered here. Its arguments and result are real Swift values whose layout
+// the app's inlined stdlib code also reads, so the emulation has to produce
+// values that are valid to native Swift code, not opaque HLE handles.
+//
+// `String` is a 16-byte `_StringObject` (`_countAndFlagsBits`, `_object`,
+// see stdlib/public/core/StringObject.swift). Small strings (<= 15 UTF-8
+// code units) keep the bytes inline and put a `0xE0|count` (ASCII) or
+// `0xA0|count` discriminator in the top byte of the second word; large
+// strings store the count and flags in the first word and a discriminated
+// pointer in the second. An *immortal*, tail-allocated string (the form
+// string literals use) points `nativeBias` (32) bytes before its
+// NUL-terminated UTF-8 bytes and needs no reference-count traffic, which
+// makes it the natural representation for strings produced by HLE.
+//
+// `Array<Element>` is a single pointer to `_ContiguousArrayStorage<Element>`
+// (frozen layout): class header (isa + inline refcount word), then the
+// `_ArrayBody` (count at +16, `(capacity << 1) | isBridgedVerbatim` at +24),
+// then the elements at +32.
+// ---------------------------------------------------------------------------
+
+/// Inline capacity of a 64-bit small string.
+const SWIFT_SMALL_STRING_CAPACITY: usize = 15;
+/// `nativeBias` for tail-allocated large strings.
+const SWIFT_STRING_NATIVE_BIAS: GuestUSize = 32;
+/// `_StringObject` discriminator bits in the second word (`_object`).
+const SWIFT_OBJECT_IS_IMMORTAL: u64 = 0x8000_0000_0000_0000;
+const SWIFT_OBJECT_IS_COCOA: u64 = 0x4000_0000_0000_0000;
+const SWIFT_OBJECT_IS_SMALL: u64 = 0x2000_0000_0000_0000;
+const SWIFT_OBJECT_IS_FOREIGN: u64 = 0x1000_0000_0000_0000;
+const SWIFT_OBJECT_ADDRESS_MASK: u64 = 0x0fff_ffff_ffff_ffff;
+/// `_StringObject.CountAndFlags` bits in the first word.
+const SWIFT_FLAGS_IS_ASCII: u64 = 0x8000_0000_0000_0000;
+const SWIFT_FLAGS_IS_NFC: u64 = 0x4000_0000_0000_0000;
+const SWIFT_FLAGS_IS_TAIL_ALLOCATED: u64 = 0x1000_0000_0000_0000;
+const SWIFT_FLAGS_COUNT_MASK: u64 = 0x0000_ffff_ffff_ffff;
+/// Upper bound on a trusted `String.count` while reading. Real path strings
+/// are tiny; a larger count means the value was not a `String` after all.
+const SWIFT_STRING_MAX_BYTES: usize = 1 << 24;
+/// Lower bound on a trusted String payload address. Guest images, stacks and
+/// the host heap all live far above this; low values are far more likely to
+/// be a misread `String.Index` than a real pointer.
+const SWIFT_STRING_MIN_ADDRESS: GuestUSize = 0x1000_0000;
+
+/// `_ContiguousArrayStorage` class-object header: metadata + refcounts.
+const SWIFT_ARRAY_HEADER_SIZE: GuestUSize = 32;
+/// `Array<String>` stores `String` (two words) per element.
+const SWIFT_ARRAY_STRING_STRIDE: GuestUSize = 16;
+/// A fresh inline refcount word: strong-extra 0 (one strong reference),
+/// unowned 1, `PureSwiftDealloc` clear (the storage is an Objective-C
+/// visible Swift class on Darwin). This is the value `swift_allocObject`
+/// writes for a brand-new class instance.
+const SWIFT_FRESH_REFCOUNT: u64 = 2;
+
+/// The address a tagged guest pointer really names. Android's heap tagger
+/// keeps `0xb4` in the top byte, which the CPU ignores (TBI), while Swift's
+/// `largeAddressBits` mask clears just the top nibble; stripping the whole
+/// top byte makes both spellings resolve to the mapped bytes.
+#[inline]
+fn swift_untagged(addr: GuestUSize) -> GuestUSize {
+    addr & 0x00ff_ffff_ffff_ffff
+}
+
+/// Read a pointer-sized guest word through an untagged address. Mirrors
+/// [crate::guest_read_u64] but also accepts the addresses Swift derives by
+/// masking (which are not 0 / 0xb4 tagged).
+fn swift_read_u64(addr: GuestUSize) -> Option<u64> {
+    let effective = swift_untagged(addr);
+    if effective < SWIFT_STRING_MIN_ADDRESS || effective >= (1u64 << 48) {
+        return None;
+    }
+    // SAFETY: canonical user-space address; callers only pass addresses their
+    // guest Swift values point at, like the existing guest_read helpers.
+    Some(unsafe { std::ptr::read_unaligned(effective as *const u64) })
+}
+
+/// Read `len` guest bytes through an untagged address.
+fn swift_read_bytes(addr: GuestUSize, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if len > SWIFT_STRING_MAX_BYTES {
+        return None;
+    }
+    let effective = swift_untagged(addr);
+    if effective < SWIFT_STRING_MIN_ADDRESS || effective >= (1u64 << 48) {
+        return None;
+    }
+    // SAFETY: see swift_read_u64; the length bound keeps a bogus `count`
+    // from turning into an unbounded read.
+    Some(unsafe { std::slice::from_raw_parts(effective as *const u8, len) }.to_vec())
+}
+
+/// Text of a lazily-bridged Cocoa string. The stored object pointer is the
+/// pointer with its top nibble cleared; HLE's heap objects are Scudo-tagged,
+/// so look the object up under both spellings.
+fn swift_bridged_string(env: &mut Environment, bits: GuestUSize) -> Option<String> {
+    let plain = bits & 0x00ff_ffff_ffff_ffff;
+    let candidates = [
+        bits,
+        plain,
+        bits | 0xb400_0000_0000_0000,
+        plain | 0xb400_0000_0000_0000,
+    ];
+    let objc = &mut crate::state(env).objc;
+    for candidate in candidates {
+        if let Some(text) = objc.read_nsstring(candidate) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Decode a Swift `String` value at `value` into its UTF-8 code units.
+/// Handles small strings, tail-allocated large strings (immortal literals and
+/// native mortal storage) and bridged Cocoa strings. Shared (non-Cocoa)
+/// storage and foreign UTF-8 forms are reported, not guessed at.
+pub(crate) fn read_swift_string(env: &mut Environment, value: GuestUSize) -> Option<Vec<u8>> {
+    if value == 0 {
+        return None;
+    }
+    let count_and_flags = swift_read_u64(value)?;
+    let object = swift_read_u64(value + 8)?;
+    if object & SWIFT_OBJECT_IS_SMALL != 0 {
+        let count = ((object >> 56) & 0x0f) as usize;
+        let mut inline = [0u8; 16];
+        inline[..8].copy_from_slice(&count_and_flags.to_le_bytes());
+        inline[8..].copy_from_slice(&object.to_le_bytes());
+        return Some(inline[..count.min(SWIFT_SMALL_STRING_CAPACITY)].to_vec());
+    }
+    if object & SWIFT_OBJECT_IS_COCOA != 0 {
+        let object_bits = object & SWIFT_OBJECT_ADDRESS_MASK;
+        return swift_bridged_string(env, object_bits).map(String::into_bytes);
+    }
+    if object & SWIFT_OBJECT_IS_FOREIGN != 0 {
+        i2d64_log::log_warn!(
+            "[swift] String value at {value:#x} uses foreign UTF-16 storage; not modelled"
+        );
+        return None;
+    }
+    let count = (count_and_flags & SWIFT_FLAGS_COUNT_MASK) as usize;
+    if count > SWIFT_STRING_MAX_BYTES {
+        return None;
+    }
+    if count_and_flags & SWIFT_FLAGS_IS_TAIL_ALLOCATED == 0 {
+        i2d64_log::log_warn!(
+            "[swift] String value at {value:#x} uses shared storage; not modelled"
+        );
+        return None;
+    }
+    let base = object & SWIFT_OBJECT_ADDRESS_MASK;
+    if base < SWIFT_STRING_NATIVE_BIAS {
+        return None;
+    }
+    swift_read_bytes(base + SWIFT_STRING_NATIVE_BIAS, count)
+}
+
+/// Encode `text` as a Swift `String` value (two words). Short strings use the
+/// inline small form; longer ones become an immortal, tail-allocated string
+/// whose bytes are NUL-terminated in a fresh guest allocation. Immortal
+/// strings are never retained or released, so no refcount has to be kept.
+fn swift_string_words(text: &[u8]) -> Option<[u64; 2]> {
+    let is_ascii = text.iter().all(|byte| *byte < 0x80);
+    if text.len() <= SWIFT_SMALL_STRING_CAPACITY {
+        let mut inline = [0u8; 16];
+        inline[..text.len()].copy_from_slice(text);
+        inline[15] = (if is_ascii { 0xe0 } else { 0xa0 }) | text.len() as u8;
+        let word0 = u64::from_le_bytes(inline[..8].try_into().ok()?);
+        let word1 = u64::from_le_bytes(inline[8..].try_into().ok()?);
+        return Some([word0, word1]);
+    }
+    let data = i2d64_core::memory::guest_malloc(text.len() as GuestUSize + 1).to_bits();
+    if data == 0 {
+        return None;
+    }
+    let effective = swift_untagged(data);
+    // SAFETY: fresh allocation of exactly text.len() + 1 bytes.
+    unsafe {
+        crate::guest_write(effective, text);
+        crate::guest_write(effective + text.len() as GuestUSize, &[0u8]);
+    }
+    if effective < SWIFT_STRING_NATIVE_BIAS {
+        return None;
+    }
+    let mut flags = SWIFT_FLAGS_IS_TAIL_ALLOCATED | (text.len() as u64);
+    if is_ascii {
+        flags |= SWIFT_FLAGS_IS_ASCII | SWIFT_FLAGS_IS_NFC;
+    }
+    let object = ((effective - SWIFT_STRING_NATIVE_BIAS) & SWIFT_OBJECT_ADDRESS_MASK)
+        | SWIFT_OBJECT_IS_IMMORTAL;
+    Some([flags, object])
+}
+
+/// Build a `[String]` value from pre-encoded string words: a fresh
+/// `_ContiguousArrayStorage<String>` with the frozen header and the elements
+/// at +32. The class metadata word is a stable dummy block; nothing the
+/// inlined `Array` code touches for reading (count, elements, refcounts)
+/// depends on it.
+fn swift_string_array(words: &[[u64; 2]]) -> Option<GuestUSize> {
+    let count = words.len() as GuestUSize;
+    let size = SWIFT_ARRAY_HEADER_SIZE + count * SWIFT_ARRAY_STRING_STRIDE;
+    let storage = i2d64_core::memory::guest_malloc(size).to_bits();
+    if storage == 0 {
+        return None;
+    }
+    let base = swift_untagged(storage);
+    let metadata = dummy_for(b"__ContiguousArrayStorage<String>");
+    // SAFETY: fresh allocation of `size` bytes.
+    unsafe {
+        crate::guest_write_u64(base, metadata);
+        crate::guest_write_u64(base + 8, SWIFT_FRESH_REFCOUNT);
+        crate::guest_write_u64(base + 16, count);
+        // _ArrayBody: capacity is stored as (capacity << 1) | isBridgedVerbatim.
+        crate::guest_write_u64(base + 24, count << 1);
+        for (index, element) in words.iter().enumerate() {
+            let at =
+                base + SWIFT_ARRAY_HEADER_SIZE + index as GuestUSize * SWIFT_ARRAY_STRING_STRIDE;
+            crate::guest_write_u64(at, element[0]);
+            crate::guest_write_u64(at + 8, element[1]);
+        }
+    }
+    Some(storage)
+}
+
+/// Split `text` on every non-overlapping occurrence of `separator`, keeping
+/// empty components (leading, trailing and between adjacent separators), the
+/// way `NSString.componentsSeparatedByString:` and the Foundation overlay do.
+fn split_on_separator<'a>(text: &'a [u8], separator: &[u8]) -> Vec<&'a [u8]> {
+    if separator.is_empty() {
+        return vec![text];
+    }
+    let mut components = Vec::new();
+    let mut start = 0usize;
+    let mut cursor = 0usize;
+    while cursor + separator.len() <= text.len() {
+        if &text[cursor..cursor + separator.len()] == separator {
+            components.push(&text[start..cursor]);
+            cursor += separator.len();
+            start = cursor;
+        } else {
+            cursor += 1;
+        }
+    }
+    components.push(&text[start..]);
+    components
+}
+
+/// `(extension in Foundation): Swift.StringProtocol.components<A where A: Swift.StringProtocol>(separatedBy: A) -> [Swift.String]`.
+///
+/// Swift's generic-parameter calling convention (IRGen
+/// `SignatureExpansion::expandParameters`) passes the explicit parameters
+/// first, then the implicit generic arguments (all type metadata, then the
+/// witness tables), and finally a pointer-represented `self` in the Swift
+/// self register (`x20` / `swiftself`). The concrete value parameters are
+/// indirect because `Self` and `A` are opaque:
+///
+///   x0  = &separatedBy
+///   x1  = `Self` type metadata
+///   x2  = `A` type metadata
+///   x3  = `Self: StringProtocol` witness table
+///   x4  = `A: StringProtocol` witness table
+///   x20 = &self
+///
+/// The result is `[String]`, one pointer, returned directly in x0. Only the
+/// two value pointers are needed: the metadata/witness arguments are ignored
+/// because splitting reads the concrete `String` values directly. A value
+/// whose layout is not a `String` (a cached generic `self`, a `Substring`)
+/// is reported and answered with a valid empty array rather than misread.
+pub fn s_swift_components_separated_by(env: &mut Environment, regs: &mut Regs) {
+    let self_ptr = regs.x[20];
+    let separator_ptr = regs.arg_int(0);
+    let Some(self_bytes) = read_swift_string(env, self_ptr) else {
+        i2d64_log::log_warn!(
+            "[swift] StringProtocol.components(separatedBy:) with non-String self ({self_ptr:#x}); returning an empty [String]"
+        );
+        regs.set_ret_int(swift_string_array(&[]).unwrap_or(0));
+        return;
+    };
+    let separator = match read_swift_string(env, separator_ptr) {
+        Some(bytes) => bytes,
+        None => {
+            i2d64_log::log_warn!(
+                "[swift] StringProtocol.components(separatedBy:) with unreadable separator ({separator_ptr:#x}); treating it as empty"
+            );
+            Vec::new()
+        }
+    };
+    let parts = split_on_separator(&self_bytes, &separator);
+    let mut words: Vec<[u64; 2]> = Vec::with_capacity(parts.len());
+    for part in &parts {
+        match swift_string_words(part) {
+            Some(encoded) => words.push(encoded),
+            None => {
+                i2d64_log::log_warn!(
+                    "[swift] StringProtocol.components(separatedBy:) could not allocate a component; returning an empty [String]"
+                );
+                words.clear();
+                break;
+            }
+        }
+    }
+    regs.set_ret_int(swift_string_array(&words).unwrap_or(0));
+}
+
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     // `(extension in Swift): Swift.Hasher.init()`.
     table.push(("$ss6HasherVABycfc", s_hasher_init));
@@ -957,6 +1265,12 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     // `(extension in Swift): Swift.Hasher.combine(Swift.UInt) -> ()`.
     table.push(("$ss6HasherV8_combineyySuF", s_hasher_combine));
     table.push(("$ss6HasherV9_finalizeSiyF", s_hasher_finalize));
+    // `(extension in Foundation): Swift.StringProtocol.components<A where
+    // A: Swift.StringProtocol>(separatedBy: A) -> [Swift.String]`.
+    table.push((
+        "$sSy10FoundationE10components11separatedBySaySSGqd___tSyRd__lF",
+        s_swift_components_separated_by,
+    ));
 
     // ---- libswiftCore runtime (Swift ABI names) ----
     table.push(("swift_allocObject", s_swift_alloc_object));
@@ -1362,5 +1676,179 @@ mod tests {
         regs.x[8] = base;
         s_hasher_init(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
+    }
+
+    // ---- Swift String / Array values -------------------------------------
+
+    /// Store an encoded Swift `String` value at a fresh guest cell.
+    fn swift_string_value(text: &str) -> GuestUSize {
+        let words = swift_string_words(text.as_bytes()).expect("encode Swift string");
+        let cell = guest_malloc(16).to_bits();
+        unsafe {
+            crate::guest_write_u64(cell, words[0]);
+            crate::guest_write_u64(cell + 8, words[1]);
+        }
+        cell
+    }
+
+    /// Read a `[String]` value the way the guest's inlined `Array` code does:
+    /// count at +16, `(capacity << 1)` at +24, elements at +32.
+    fn string_array_contents(env: &mut Environment, storage: GuestUSize) -> Vec<String> {
+        assert_ne!(storage, 0, "components returned a null array");
+        let base = swift_untagged(storage);
+        let count = swift_read_u64(base + 16).expect("array count") as usize;
+        let capacity_and_flags = swift_read_u64(base + 24).expect("capacity word");
+        assert_eq!(capacity_and_flags >> 1, count as u64);
+        assert_eq!(capacity_and_flags & 1, 0, "String is not bridged verbatim");
+        (0..count)
+            .map(|index| {
+                let element = base
+                    + SWIFT_ARRAY_HEADER_SIZE
+                    + index as GuestUSize * SWIFT_ARRAY_STRING_STRIDE;
+                let bytes = read_swift_string(env, element).expect("array element is a String");
+                String::from_utf8(bytes).expect("UTF-8")
+            })
+            .collect()
+    }
+
+    /// Call the `components(separatedBy:)` HLE entry point with the Swift
+    /// generic ABI: x0 = &separatedBy, x20 = &self.
+    fn components(env: &mut Environment, text: &str, separator: &str) -> Vec<String> {
+        let self_value = swift_string_value(text);
+        let separator_value = swift_string_value(separator);
+        let mut regs = Regs::new();
+        regs.x[20] = self_value;
+        regs.x[0] = separator_value;
+        s_swift_components_separated_by(env, &mut regs);
+        string_array_contents(env, regs.x[0])
+    }
+
+    #[test]
+    fn swift_strings_round_trip_through_small_and_immortal_forms() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+
+        // The literal "/" is a one-byte small string: count 1, ASCII bit set.
+        assert_eq!(
+            swift_string_words(b"/").unwrap(),
+            [0x2f, 0xe100_0000_0000_0000],
+            "small-string discriminator and count"
+        );
+
+        for text in [
+            "",
+            "/",
+            "abc",
+            "123456789012345",
+            "1234567890123456",
+            "BiliBiliMD/Log.swift",
+            "文件/路径/组件名称.swift",
+        ] {
+            let words = swift_string_words(text.as_bytes()).unwrap();
+            let cell = guest_malloc(16).to_bits();
+            unsafe {
+                crate::guest_write_u64(cell, words[0]);
+                crate::guest_write_u64(cell + 8, words[1]);
+            }
+            assert_eq!(
+                read_swift_string(&mut env, cell).as_deref(),
+                Some(text.as_bytes()),
+                "round trip of {text:?}"
+            );
+            if text.len() > SWIFT_SMALL_STRING_CAPACITY {
+                assert_eq!(
+                    words[1] >> 60,
+                    0x8,
+                    "large strings use the immortal discriminator"
+                );
+                assert_eq!(words[0] & SWIFT_FLAGS_COUNT_MASK, text.len() as u64);
+                assert_ne!(words[0] & SWIFT_FLAGS_IS_TAIL_ALLOCATED, 0);
+                let data = (words[1] & SWIFT_OBJECT_ADDRESS_MASK) + SWIFT_STRING_NATIVE_BIAS;
+                assert_eq!(
+                    unsafe { crate::guest_read(swift_untagged(data), 1)[0] },
+                    text.as_bytes()[0]
+                );
+                assert_eq!(
+                    unsafe { crate::guest_read(swift_untagged(data) + text.len() as u64, 1) },
+                    vec![0],
+                    "immortal strings are NUL-terminated"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn components_separated_by_splits_like_nsstring() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+
+        assert_eq!(
+            components(&mut env, "BiliBiliMD/Log.swift", "/"),
+            ["BiliBiliMD", "Log.swift"]
+        );
+        // Leading, trailing and adjacent separators keep empty components.
+        assert_eq!(components(&mut env, "/a//b/", "/"), ["", "a", "", "b", ""]);
+        assert_eq!(components(&mut env, "a::b::c", "::"), ["a", "b", "c"]);
+        assert_eq!(components(&mut env, "no separator", "/"), ["no separator"]);
+        // An empty separator returns the receiver as the single component
+        // (what the Foundation overlay's NSString path does).
+        assert_eq!(components(&mut env, "abc", ""), ["abc"]);
+        assert_eq!(components(&mut env, "a", "a"), ["", ""]);
+        assert_eq!(
+            components(&mut env, "文件/路径/组件名称.swift", "/"),
+            ["文件", "路径", "组件名称.swift"]
+        );
+        // Every component is a full Swift String: one element whose final
+        // component is longer than the 15-byte small-string limit.
+        assert_eq!(
+            components(&mut env, "prefix/12345678901234567890", "/"),
+            ["prefix", "12345678901234567890"]
+        );
+    }
+
+    #[test]
+    fn components_reads_self_from_the_swift_self_register() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let self_value = swift_string_value("left/right");
+        let separator_value = swift_string_value("/");
+        // The metadata / witness arguments (x1..x4) are ignored.
+        let mut regs = Regs::new();
+        regs.x[20] = self_value; // swiftself
+        regs.x[0] = separator_value; // &separatedBy
+        regs.x[1] = 0x1111;
+        regs.x[2] = 0x2222;
+        regs.x[3] = 0x3333;
+        regs.x[4] = 0x4444;
+        s_swift_components_separated_by(&mut env, &mut regs);
+        assert_eq!(
+            string_array_contents(&mut env, regs.x[0]),
+            ["left", "right"]
+        );
+    }
+
+    #[test]
+    fn components_with_unreadable_self_returns_a_valid_empty_array() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let separator_value = swift_string_value("/");
+        let mut regs = Regs::new();
+        regs.x[20] = 0;
+        regs.x[0] = separator_value;
+        s_swift_components_separated_by(&mut env, &mut regs);
+        let contents = string_array_contents(&mut env, regs.x[0]);
+        assert!(contents.is_empty());
+    }
+
+    #[test]
+    fn the_components_symbol_is_registered() {
+        let mut env = Environment::new(Settings::default());
+        crate::register_all(&mut env);
+        assert!(
+            env.dyld
+                .lookup("_$sSy10FoundationE10components11separatedBySaySSGqd___tSyRd__lF")
+                .is_some(),
+            "the Bilibili crash symbol must resolve to HLE, not the auto-stub"
+        );
     }
 }
