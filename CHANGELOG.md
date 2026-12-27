@@ -49,6 +49,15 @@ and the next array access faulted. The entry point is now answered by HLE
   trampolines back into the emulator (`i2d64_swift_vwt_*`) and whose
   size/stride/flags live at the ABI-frozen offsets. This lets the guest size
   the value, copy it, and pass it indirectly.
+- **`String.init(describing:)`** (`_$sSS10describingSSx_tclufC`, the next
+  crash, from `tprint`'s `else` branch with `item: Any`): x0 points at the
+  generic `Subject` value and x1 carries the `Subject` metadata (the
+  constructor's thin `String.Type` self follows and is ignored); the result
+  is a direct 16-byte String in x0/x1. For `Any` the 32-byte existential
+  container is opened (value buffer, dynamic metadata at +24) and the value
+  is formatted with the same primitive description table as the
+  `CustomStringConvertible.description` thunk; unknown types return an empty
+  String and log once.
 
 ## Round 62 — compact-unwind frame fix and unwind diagnostics
 

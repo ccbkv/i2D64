@@ -112,6 +112,15 @@ clearly — nothing silently fakes success (unless the opt-in
   The nominal type descriptor word is left null. The `.utf8` value accessor
   and the String/Data overlay functions that consume the value are separate
   symbols and are not implemented here.
+- `String.init(describing:)` (`$sSS10describingSSx_tclufC`, the unconstrained
+  generic entry used when the static type is `Any`, as in `ellekit.tprint`'s
+  loop) is implemented as a description rather than the stdlib's
+  `_print_unlocked`: x0 points at the value and x1 is the `Subject` metadata;
+  for `Any` the 32-byte existential container is decoded (three-word value
+  buffer, dynamic metadata at +24). `String`, the fixed-width integers,
+  `Bool`, `Float` and `Double` are formatted; any other type logs once and
+  yields an empty String, since protocol conformance lookup and Mirror-based
+  reflection are not modelled.
 - Any other `$s...` symbol still stops the run as unimplemented.
 
 ## C++ runtime

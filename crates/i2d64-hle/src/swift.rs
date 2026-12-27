@@ -1313,6 +1313,80 @@ pub fn s_swift_string_append(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+/// `Swift.String.init<Subject>(describing: Subject)` — the unconstrained
+/// generic initializer (`$sSS10describingSSx_tclufC`), selected when the
+/// static type of the value is `Any` (the `ellekit.tprint` loop calls it
+/// for `String(describing: item)`).
+///
+/// A struct allocating constructor's ABI is the method signature: the
+/// `@in_guaranteed Subject` value arrives indirectly in x0, the implicit
+/// generic argument (Subject metadata) in x1, the constructor's thin
+/// `String.Type` self follows (the crash registers carry String metadata in
+/// x2), and the 16-byte `String` result is returned directly in x0/x1.
+///
+/// The real implementation is `self.init(); _print_unlocked(instance,
+/// &self)`; the protocol-conformance lookup and Mirror machinery that
+/// `_print_unlocked` needs are not modelled. For an `Any` value the dynamic
+/// type metadata is read from the 32-byte existential container (three-word
+/// value buffer, metadata at +24) and the usual stdlib primitives are
+/// formatted; anything else is reported once and yields a valid empty String.
+pub fn s_swift_string_describing(env: &mut Environment, regs: &mut Regs) {
+    let instance = regs.arg_int(0);
+    let subject_metadata = regs.arg_int(1);
+    let words = swift_described_words(env, subject_metadata, instance).unwrap_or_else(|| {
+        i2d64_log::log_once!(
+            "[swift] String(describing:) has no description for subject metadata {subject_metadata:#x}; returning an empty string"
+        );
+        swift_empty_string_words()
+    });
+    regs.x[0] = words[0];
+    regs.x[1] = words[1];
+}
+
+/// Does this mangled symbol name the `Any` existential metadata
+/// (`_$sypN`)?
+fn swift_any_metadata_symbol(symbol: &str) -> bool {
+    let mangled = symbol.strip_prefix('_').unwrap_or(symbol);
+    let mangled = mangled.strip_prefix("$s").unwrap_or(mangled);
+    mangled == "ypN" || mangled == "yp"
+}
+
+/// Recognize `Any`'s metadata, whether it is a missing data-symbol
+/// trampoline (`_$sypN`) or an HLE-synthesized block keyed by its mangled
+/// name.
+fn swift_is_any_metadata(env: &Environment, metadata: GuestUSize) -> bool {
+    if let Some(symbol) = swift_trampoline_symbol(env, metadata) {
+        return swift_any_metadata_symbol(&symbol);
+    }
+    let Some(key) = swift_synthetic_symbol(metadata) else {
+        return false;
+    };
+    match std::str::from_utf8(&key) {
+        Ok(text) => swift_any_metadata_symbol(text),
+        Err(_) => false,
+    }
+}
+
+/// The description String for a value passed to `String(describing:)`.
+fn swift_described_words(
+    env: &mut Environment,
+    subject_metadata: GuestUSize,
+    instance: GuestUSize,
+) -> Option<[u64; 2]> {
+    if instance == 0 {
+        return None;
+    }
+    if swift_is_any_metadata(env, subject_metadata) {
+        // `Any` = { three-word inline value buffer; dynamic metadata }.
+        let dynamic_metadata = swift_read_u64(instance + 24)?;
+        if dynamic_metadata == 0 {
+            return None;
+        }
+        return swift_synthetic_description(env, dynamic_metadata, instance);
+    }
+    swift_synthetic_description(env, subject_metadata, instance)
+}
+
 // ---------------------------------------------------------------------------
 // Protocol witness dispatch thunks.
 //
@@ -1829,6 +1903,8 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     ));
     // `(extension in Swift): Swift.String.append(Swift.String) -> ()`.
     table.push(("$sSS6appendyySSF", s_swift_string_append));
+    // `(extension in Swift): Swift.String.init<Subject>(describing: Subject)`.
+    table.push(("$sSS10describingSSx_tclufC", s_swift_string_describing));
     // `(extension in Swift): Swift.CustomStringConvertible.description.getter`
     // resilient method dispatch thunk.
     table.push((
@@ -2490,6 +2566,91 @@ mod tests {
             env.dyld.lookup("_$sSS6appendyySSF").is_some(),
             "the Bilibili crash symbol must resolve to HLE, not the auto-stub"
         );
+    }
+
+    // ---- String.init(describing:) -----------------------------------------
+
+    /// A 32-byte `Any` holding `text` inline: three-word value buffer, dynamic
+    /// metadata word at +24.
+    fn any_container_with_string(text: &str) -> GuestUSize {
+        let cell = guest_malloc(32).to_bits();
+        let words = swift_string_words(text.as_bytes()).expect("encode String");
+        let metadata = dummy_for(b"SS");
+        unsafe {
+            crate::guest_write_u64(cell, words[0]);
+            crate::guest_write_u64(cell + 8, words[1]);
+            crate::guest_write_u64(cell + 16, 0);
+            crate::guest_write_u64(cell + 24, metadata);
+        }
+        cell
+    }
+
+    fn describing_call(
+        env: &mut Environment,
+        subject_metadata: GuestUSize,
+        instance: GuestUSize,
+    ) -> String {
+        let mut regs = Regs::new();
+        regs.x[0] = instance;
+        regs.x[1] = subject_metadata;
+        s_swift_string_describing(env, &mut regs);
+        string_from_words(env, [regs.x[0], regs.x[1]])
+    }
+
+    #[test]
+    fn describing_reads_the_value_out_of_an_any_container() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        assert!(swift_any_metadata_symbol("_$sypN"));
+        let container = any_container_with_string("hello");
+        assert_eq!(
+            describing_call(&mut env, dummy_for(b"yp"), container),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn describing_formats_an_any_wrapped_primitive() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        // Int(21) boxed in Any: 8-byte value inline, Int metadata at +24.
+        let cell = guest_malloc(32).to_bits();
+        unsafe {
+            crate::guest_write_u64(cell, 21);
+            crate::guest_write_u64(cell + 8, 0);
+            crate::guest_write_u64(cell + 16, 0);
+            crate::guest_write_u64(cell + 24, dummy_for(b"Si"));
+        }
+        assert_eq!(describing_call(&mut env, dummy_for(b"yp"), cell), "21");
+    }
+
+    #[test]
+    fn describing_formats_a_concrete_subject() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let value = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write_u64(value, 7) };
+        assert_eq!(describing_call(&mut env, dummy_for(b"Si"), value), "7");
+        let string = swift_string_value("abc");
+        assert_eq!(describing_call(&mut env, dummy_for(b"SS"), string), "abc");
+    }
+
+    #[test]
+    fn describing_an_unknown_subject_returns_an_empty_string() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let value = guest_malloc(8).to_bits();
+        assert_eq!(
+            describing_call(&mut env, dummy_for(b"gen:unknown"), value),
+            ""
+        );
+    }
+
+    #[test]
+    fn the_describing_initializer_is_registered() {
+        let mut env = Environment::new(Settings::default());
+        crate::register_all(&mut env);
+        assert!(env.dyld.lookup("_$sSS10describingSSx_tclufC").is_some());
     }
 
     // ---- CustomStringConvertible.description dispatch thunk ----------------
