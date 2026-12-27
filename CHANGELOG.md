@@ -58,6 +58,16 @@ and the next array access faulted. The entry point is now answered by HLE
   is formatted with the same primitive description table as the
   `CustomStringConvertible.description` thunk; unknown types return an empty
   String and log once.
+- **`swift_setDeallocating`** (`_swift_setDeallocating`): the stack-promoted
+  `_ContiguousArrayStorage<Any>` created by `swift_initStackObject` inside
+  `ellekit.print` reached its inline deallocation sequence. The emulator now
+  performs the runtime operation: clear the strong-extra count and set the
+  `IsDeiniting` bit in the 64-bit inline refcount word (immortal and
+  side-table objects untouched). `swift_initStackObject` and
+  `swift_initStaticObject` also now write the object header the runtime
+  defines (metadata, then `RefCountBits(0, 2)` for stack objects and the
+  immortal bits for static objects) instead of only recording arc-table
+  bookkeeping.
 
 ## Round 62 — compact-unwind frame fix and unwind diagnostics
 

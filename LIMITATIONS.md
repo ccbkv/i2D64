@@ -121,6 +121,14 @@ clearly — nothing silently fakes success (unless the opt-in
   `Bool`, `Float` and `Double` are formatted; any other type logs once and
   yields an empty String, since protocol conformance lookup and Mirror-based
   reflection are not modelled.
+- `swift_setDeallocating` is implemented: it clears the strong-extra count
+  and sets the `IsDeiniting` bit in the 64-bit inline refcount word
+  (`RefCount.h` layout), leaving immortal and side-table objects alone.
+  `swift_initStackObject` and `swift_initStaticObject` now write the
+  standard object header (metadata word plus `RefCountBits(0, 2)` /
+  immortal refcounts) that the guest's inlined reference-count code reads.
+  The deinit body itself and `swift_deallocObject` are separate symbols; the
+  emulator never frees Swift heap storage.
 - Any other `$s...` symbol still stops the run as unimplemented.
 
 ## C++ runtime

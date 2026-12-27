@@ -874,10 +874,32 @@ pub fn s_swift_conforms_to_protocol2(_env: &mut Environment, regs: &mut Regs) {
     s_swift_conforms_to_protocol(_env, regs);
 }
 
-/// `swift_initStaticObject` / `swift_initStackObject`: set a fresh refcount.
+/// Inline reference-count bits, 64-bit Swift layout (RefCount.h):
+/// bit 0 PureSwiftDealloc, bits 1..31 unowned count, bit 32 IsDeiniting,
+/// bits 33..62 strong-extra count, bit 63 UseSlowRC. The physical strong
+/// count is the extra count + 1.
+const SWIFT_RC_PURE_SWIFT_DEALLOC: u64 = 1;
+const SWIFT_RC_IS_DEINITING: u64 = 1 << 32;
+const SWIFT_RC_STRONG_MASK: u64 = 0x7fff_fffe_0000_0000;
+const SWIFT_RC_USE_SLOW_RC: u64 = 1 << 63;
+/// `RefCountBits(strongExtra: 0, unowned: 2)` — `initForNotFreeing()`, what
+/// `swift_initStackObject` writes: the extra unowned reference keeps the
+/// final release from freeing stack memory.
+const SWIFT_STACK_OBJECT_REFCOUNT: u64 = SWIFT_RC_PURE_SWIFT_DEALLOC | (2 << 1);
+/// `RefCountBits::immortalBits()` — what `swift_initStaticObject` writes.
+const SWIFT_IMMORTAL_REFCOUNT: u64 = (2 << 33) | 0xffff_ffff | SWIFT_RC_USE_SLOW_RC;
+
+/// `swift_initStaticObject(metadata, object)`: write the header of a
+/// statically-allocated object (immortal refcounts).
 pub fn s_swift_init_static_object(_env: &mut Environment, regs: &mut Regs) {
+    let metadata = regs.arg_int(0);
     let obj = regs.arg_int(1);
     if obj != 0 {
+        // SAFETY: the caller supplies storage for a HeapObject header.
+        unsafe {
+            crate::guest_write_u64(obj, metadata);
+            crate::guest_write_u64(obj + 8, SWIFT_IMMORTAL_REFCOUNT);
+        }
         arc_counts()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -886,15 +908,44 @@ pub fn s_swift_init_static_object(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(obj);
 }
 
+/// `swift_initStackObject(metadata, object)`: write the header of a
+/// stack-promoted object (`initForNotFreeing` refcounts).
 pub fn s_swift_init_stack_object(_env: &mut Environment, regs: &mut Regs) {
+    let metadata = regs.arg_int(0);
     let obj = regs.arg_int(1);
     if obj != 0 {
+        // SAFETY: the caller supplies storage for a HeapObject header.
+        unsafe {
+            crate::guest_write_u64(obj, metadata);
+            crate::guest_write_u64(obj + 8, SWIFT_STACK_OBJECT_REFCOUNT);
+        }
         arc_counts()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(obj, (1, 1));
+            .insert(obj, (1, 2));
     }
     regs.set_ret_int(obj);
+}
+
+/// `swift_setDeallocating(object)`: begin deinitialization of an object whose
+/// last strong reference is gone. This is `decrementFromOneNonAtomic`: the
+/// strong-extra count is cleared and `IsDeiniting` is set. Immortal objects
+/// and objects with a side table (not modelled here) are left alone.
+pub fn s_swift_set_deallocating(_env: &mut Environment, regs: &mut Regs) {
+    let object = regs.arg_int(0);
+    if object != 0 {
+        if let Some(bits) = swift_read_u64(object + 8) {
+            let immortal = (bits & 0xffff_ffff) == 0xffff_ffff && bits & SWIFT_RC_USE_SLOW_RC != 0;
+            let has_side_table = bits & SWIFT_RC_USE_SLOW_RC != 0 && !immortal;
+            if !immortal && !has_side_table {
+                let new_bits = (bits & !SWIFT_RC_STRONG_MASK) | SWIFT_RC_IS_DEINITING;
+                // SAFETY: the object header was readable, and the refcount
+                // word is writable for any live HeapObject.
+                unsafe { crate::guest_write_u64(object + 8, new_bits) };
+            }
+        }
+    }
+    regs.set_ret_int(0);
 }
 
 /// `swift_deallocClassInstance` / `swift_deallocPartialClassObject`.
@@ -2006,6 +2057,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("swift_conformsToProtocol2", s_swift_conforms_to_protocol2));
     table.push(("swift_initStaticObject", s_swift_init_static_object));
     table.push(("swift_initStackObject", s_swift_init_stack_object));
+    table.push(("swift_setDeallocating", s_swift_set_deallocating));
     table.push(("swift_deallocClassInstance", s_swift_dealloc_class_instance));
     table.push(("swift_deallocPartialClassObject", s_swift_dealloc_partial_class_object));
     table.push(("swift_beginAccess", s_swift_begin_access));
@@ -2866,5 +2918,81 @@ mod tests {
         let mut env = Environment::new(Settings::default());
         crate::register_all(&mut env);
         assert!(env.dyld.lookup("_$sSS10FoundationE8EncodingVMa").is_some());
+    }
+
+    // ---- Object headers and deallocation -----------------------------------
+
+    #[test]
+    fn stack_and_static_objects_get_the_standard_header() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let metadata = dummy_for(b"stack-object-metadata");
+
+        let stack = guest_malloc(64).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = metadata;
+        regs.x[1] = stack;
+        s_swift_init_stack_object(&mut env, &mut regs);
+        assert_eq!(regs.x[0], stack);
+        assert_eq!(unsafe { crate::guest_read_u64(stack) }, metadata);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(stack + 8) },
+            SWIFT_STACK_OBJECT_REFCOUNT
+        );
+        assert_eq!(
+            SWIFT_STACK_OBJECT_REFCOUNT, 5,
+            "initForNotFreeing writes RefCountBits(0, 2) with PureSwiftDealloc"
+        );
+
+        let fixed = guest_malloc(64).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = metadata;
+        regs.x[1] = fixed;
+        s_swift_init_static_object(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(fixed) }, metadata);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(fixed + 8) },
+            SWIFT_IMMORTAL_REFCOUNT
+        );
+    }
+
+    #[test]
+    fn set_deallocating_moves_the_last_strong_reference_to_deiniting() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let object = guest_malloc(64).to_bits();
+        // RefCountBits(strongExtra: 3, unowned: 1): four strong references.
+        let bits = (3u64 << 33) | SWIFT_RC_PURE_SWIFT_DEALLOC | (1 << 1);
+        unsafe { crate::guest_write_u64(object + 8, bits) };
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        s_swift_set_deallocating(&mut env, &mut regs);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(object + 8) },
+            SWIFT_RC_IS_DEINITING | SWIFT_RC_PURE_SWIFT_DEALLOC | (1 << 1),
+            "strong-extra count cleared, IsDeiniting set, unowned/flags kept"
+        );
+    }
+
+    #[test]
+    fn set_deallocating_leaves_immortal_objects_alone() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let object = guest_malloc(64).to_bits();
+        unsafe { crate::guest_write_u64(object + 8, SWIFT_IMMORTAL_REFCOUNT) };
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        s_swift_set_deallocating(&mut env, &mut regs);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(object + 8) },
+            SWIFT_IMMORTAL_REFCOUNT
+        );
+    }
+
+    #[test]
+    fn the_set_deallocating_symbol_is_registered() {
+        let mut env = Environment::new(Settings::default());
+        crate::register_all(&mut env);
+        assert!(env.dyld.lookup("_swift_setDeallocating").is_some());
     }
 }
