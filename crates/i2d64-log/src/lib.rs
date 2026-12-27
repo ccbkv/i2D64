@@ -353,7 +353,60 @@ pub fn recent_calls_fast() -> Vec<String> {
             aux >> 32
         ));
     }
+    if let Some(blocked) = blocked_call() {
+        out.push(blocked);
+    }
     out
+}
+
+// ---- blocked main-thread HLE wait breadcrumb ------------------------------
+//
+// A blocking HLE call never completes, so it never enters the recent-calls
+// ring; a watchdog report would only show the call *before* the block. The
+// waiting handlers (dispatch_semaphore_wait, pthread_cond_wait, ...) record
+// themselves here while they park so crash reports can name the call the main
+// thread is stuck in. Only the emulated main thread records; nested waits
+// keep a small per-thread stack and publish the top entry.
+thread_local! {
+    static BLOCKED_WAITS: std::cell::RefCell<Vec<(&'static str, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+static BLOCKED_WAIT: Mutex<Option<(&'static str, u64)>> = Mutex::new(None);
+static BLOCKED_PUMPS: AtomicU64 = AtomicU64::new(0);
+
+fn publish_blocked_wait() {
+    let top = BLOCKED_WAITS.with(|stack| stack.borrow().last().copied());
+    *BLOCKED_WAIT.lock().unwrap_or_else(|e| e.into_inner()) = top;
+}
+
+/// Record that the main guest thread is about to park in `label`.
+pub fn blocked_wait_enter(label: &'static str) {
+    BLOCKED_WAITS.with(|stack| stack.borrow_mut().push((label, now_ms())));
+    publish_blocked_wait();
+}
+
+/// Drop the record after the wait returns.
+pub fn blocked_wait_leave() {
+    BLOCKED_WAITS.with(|stack| {
+        stack.borrow_mut().pop();
+    });
+    publish_blocked_wait();
+}
+
+/// Count a queued main-queue block executed while the main thread was waiting.
+pub fn note_blocked_pump() {
+    BLOCKED_PUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The main guest thread's current blocking wait, phrased as a recent-call
+/// entry: `<blocked> name (N ms, M queued block(s) drained)`.
+pub fn blocked_call() -> Option<String> {
+    let (label, since) = (*BLOCKED_WAIT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let pumps = BLOCKED_PUMPS.load(std::sync::atomic::Ordering::Relaxed);
+    Some(format!(
+        "<blocked> {label} ({} ms, {pumps} queued block(s) drained)",
+        now_ms().saturating_sub(since)
+    ))
 }
 
 /// Fast-path flags: `debug_enabled`/`record_call` are called on very hot
@@ -661,8 +714,13 @@ pub fn record_call_raw(
 
 /// The last traced calls, oldest first (compact text form).
 pub fn recent_calls() -> Vec<String> {
-    with_logger(|logger| logger.calls.iter().map(|c| c.compact()).collect())
-        .unwrap_or_default()
+    let mut out =
+        with_logger(|logger| logger.calls.iter().map(|c| c.compact()).collect::<Vec<_>>())
+            .unwrap_or_default();
+    if let Some(blocked) = blocked_call() {
+        out.push(blocked);
+    }
+    out
 }
 
 /// The last traced calls with raw registers preserved, oldest first, for
@@ -681,6 +739,9 @@ pub fn clear_buffers() {
         logger.last_call.clear();
         logger.call_repeat_count = 0;
     });
+    BLOCKED_WAITS.with(|stack| stack.borrow_mut().clear());
+    *BLOCKED_WAIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    BLOCKED_PUMPS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `log!`-style macro for errors: things that should not happen.
@@ -971,6 +1032,22 @@ mod tests {
         assert!(crumbs.iter().any(|c| c.contains("fread") && c.contains("0x10000234")));
         assert!(crumbs.iter().any(|c| c.contains("fclose")));
         assert!(crumbs.iter().any(|c| c.contains("-> 0x2a")));
+    }
+
+    #[test]
+    fn blocked_wait_breadcrumb_tracks_nested_waits() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_buffers();
+        assert!(blocked_call().is_none());
+        blocked_wait_enter("dispatch_semaphore_wait");
+        let top = blocked_call().expect("outer wait recorded");
+        assert!(top.contains("<blocked> dispatch_semaphore_wait"));
+        blocked_wait_enter("pthread_cond_wait");
+        assert!(blocked_call().is_some_and(|c| c.contains("<blocked> pthread_cond_wait")));
+        blocked_wait_leave();
+        assert!(blocked_call().is_some_and(|c| c.contains("<blocked> dispatch_semaphore_wait")));
+        blocked_wait_leave();
+        assert!(blocked_call().is_none());
     }
 
     #[test]

@@ -11851,6 +11851,10 @@ fn mach_semaphore_wait(env: &mut Environment, port: u32, deadline: Option<Instan
     let Some(semaphore) = state(env).libc.mach_semaphores.get(&port).cloned() else {
         return KERN_INVALID_ARGUMENT;
     };
+    let main = crate::dispatch_pthread::on_main_guest_thread(env);
+    if main {
+        i2d64_log::blocked_wait_enter("semaphore_wait");
+    }
     let lock = env.lock.clone();
     let mut value = semaphore.value.lock().unwrap_or_else(|e| e.into_inner());
     let broadcast = value.broadcast;
@@ -11880,6 +11884,9 @@ fn mach_semaphore_wait(env: &mut Environment, port: u32, deadline: Option<Instan
     };
     drop(value);
     lock.reacquire(depth);
+    if main {
+        i2d64_log::blocked_wait_leave();
+    }
     result
 }
 
@@ -12027,10 +12034,20 @@ fn s_mach_msg(env: &mut Environment, regs: &mut Regs) {
             regs.set_ret_u32(RCV_TIMED_OUT);
             return;
         }
+        let main = crate::dispatch_pthread::on_main_guest_thread(env);
+        if main {
+            i2d64_log::blocked_wait_enter("mach_msg(receive)");
+        }
         let lock = env.lock.clone();
         let depth = lock.release_all();
         std::thread::sleep(wait);
         lock.reacquire(depth);
+        if main {
+            i2d64_log::blocked_wait_leave();
+            if crate::dispatch_pthread::drain_one_main_task(env) {
+                i2d64_log::note_blocked_pump();
+            }
+        }
     }
 }
 

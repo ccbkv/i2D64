@@ -63,7 +63,7 @@ fn wait_ready(env: &mut Environment, regs: &Regs, state: u64) -> bool {
     while unsafe { guest_read_u32(state + FLAGS) } & READY == 0 {
         let mut wait = *regs;
         wait.x[0] = state + CONDITION;
-        native::wait(env, &mut wait, state + MUTEX, None);
+        native::wait(env, &mut wait, state + MUTEX, None, "std::future::wait");
         if wait.x[0] != 0 {
             sync(env, regs, native::mutex_unlock, state + MUTEX);
             env.stop_with_report("libc++ future wait failed", regs);

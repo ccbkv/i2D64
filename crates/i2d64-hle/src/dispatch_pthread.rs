@@ -748,7 +748,9 @@ fn s_sem_wait(env: &mut Environment, regs: &mut Regs) {
         return;
     };
     let pump = on_main_guest_thread(env);
-    let acquired = wait_pumping_main_queue(env, Wait::Forever, pump, |wait| latch.take(wait));
+    let acquired = wait_pumping_main_queue(env, Wait::Forever, pump, "sem_wait", |wait| {
+        latch.take(wait)
+    });
     if acquired {
         regs.set_ret_i32(0);
     } else {
@@ -792,7 +794,8 @@ fn s_sem_timedwait(env: &mut Environment, regs: &mut Regs) {
         Wait::Until(Instant::now() + Duration::from_nanos((deadline_ns - now_ns) as u64))
     };
     let pump = on_main_guest_thread(env);
-    let acquired = wait_pumping_main_queue(env, wait, pump, |wait| latch.take(wait));
+    let acquired =
+        wait_pumping_main_queue(env, wait, pump, "sem_timedwait", |wait| latch.take(wait));
     if acquired {
         regs.set_ret_i32(0);
     } else {
@@ -840,7 +843,9 @@ pub fn s_dispatch_semaphore_wait(env: &mut Environment, regs: &mut Regs) {
     };
     let wait = dispatch_wait_kind(timeout);
     let pump = on_main_guest_thread(env);
-    let acquired = wait_pumping_main_queue(env, wait, pump, |wait| latch.take(wait));
+    let acquired = wait_pumping_main_queue(env, wait, pump, "dispatch_semaphore_wait", |wait| {
+        latch.take(wait)
+    });
     // 0 = acquired; non-zero = timed out (DISPATCH_TIME_NOW try-waits must
     // stay distinguishable from success).
     regs.set_ret_int(if acquired {
@@ -936,7 +941,9 @@ pub fn s_dispatch_group_wait(env: &mut Environment, regs: &mut Regs) {
     };
     let wait = dispatch_wait_kind(timeout);
     let pump = on_main_guest_thread(env);
-    let done = wait_pumping_main_queue(env, wait, pump, |wait| group.latch.wait_zero(wait));
+    let done = wait_pumping_main_queue(env, wait, pump, "dispatch_group_wait", |wait| {
+        group.latch.wait_zero(wait)
+    });
     regs.set_ret_int(if done {
         0
     } else if timeout == 0 {
@@ -982,7 +989,7 @@ fn monotonic_ns() -> u64 {
 const WAIT_PUMP_SLICE: Duration = Duration::from_millis(1);
 
 /// Is the current guest thread the emulated main thread?
-pub(super) fn on_main_guest_thread(env: &Environment) -> bool {
+pub(crate) fn on_main_guest_thread(env: &Environment) -> bool {
     env.threads.current().is_some_and(|thread| thread.is_main)
 }
 
@@ -1002,6 +1009,7 @@ fn wait_pumping_main_queue(
     env: &mut Environment,
     wait: Wait,
     pump: bool,
+    label: &'static str,
     mut attempt: impl FnMut(Wait) -> bool,
 ) -> bool {
     if !pump || matches!(wait, Wait::Try) {
@@ -1016,11 +1024,14 @@ fn wait_pumping_main_queue(
         Wait::Until(deadline) => Some(deadline),
         Wait::Try => unreachable!(),
     };
+    i2d64_log::blocked_wait_enter(label);
     loop {
         if attempt(Wait::Try) {
+            i2d64_log::blocked_wait_leave();
             return true;
         }
         if drain_one_main_task(env) {
+            i2d64_log::note_blocked_pump();
             i2d64_log::log_once!(
                 "[dispatch] main thread drained a queued block while blocked in a wait"
             );
@@ -1029,6 +1040,7 @@ fn wait_pumping_main_queue(
         let now = Instant::now();
         if let Some(deadline) = deadline {
             if now >= deadline {
+                i2d64_log::blocked_wait_leave();
                 return false;
             }
         }
@@ -1040,6 +1052,7 @@ fn wait_pumping_main_queue(
         let acquired = attempt(Wait::Until(now + slice));
         lock.reacquire(depth);
         if acquired {
+            i2d64_log::blocked_wait_leave();
             return true;
         }
     }
@@ -2516,10 +2529,15 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     match claim_once_flag(flag, ONCE_INIT_TIMEOUT, || {
         // Sleep outside the env lock so the initializer can make
         // progress (it needs the env lock for every HLE call).
+        let main = on_main_guest_thread(env);
+        if main {
+            i2d64_log::blocked_wait_enter("call_once");
+        }
         let depth = env.lock.release_all();
         std::thread::sleep(std::time::Duration::from_millis(1));
         env.lock.reacquire(depth);
-        if on_main_guest_thread(env) {
+        if main {
+            i2d64_log::blocked_wait_leave();
             drain_one_main_task(env);
         }
     }) {
@@ -2765,11 +2783,17 @@ fn claim_initializer(
         };
         let lock = env.lock.clone();
         let depth = lock.release_all();
+        if pump {
+            i2d64_log::blocked_wait_enter("dispatch_once/__cxa_guard_acquire");
+        }
         let done = initializer.done.lock().unwrap_or_else(|e| e.into_inner());
         let _ = initializer
             .ready
             .wait_timeout_while(done, slice, |done| !*done);
         lock.reacquire(depth);
+        if pump {
+            i2d64_log::blocked_wait_leave();
+        }
         if env.exit_requested() {
             env.stop_with_report("Guest stopped during initialization", regs);
         }
@@ -8396,8 +8420,13 @@ mod semaphore_tests {
             .get(&sem)
             .cloned()
             .expect("semaphore latch");
-        let acquired =
-            wait_pumping_main_queue(&mut env, Wait::Forever, true, |wait| latch.take(wait));
+        let acquired = wait_pumping_main_queue(
+            &mut env,
+            Wait::Forever,
+            true,
+            "test_semaphore_wait",
+            |wait| latch.take(wait),
+        );
         assert!(acquired, "the queued signal block must run while waiting");
         assert!(crate::state(&mut env).dispatch.main_queue_tasks.is_empty());
     }
@@ -8411,6 +8440,7 @@ mod semaphore_tests {
             &mut env,
             Wait::Until(started + Duration::from_millis(5)),
             true,
+            "test_semaphore_wait",
             |wait| latch.take(wait),
         );
         assert!(!acquired);

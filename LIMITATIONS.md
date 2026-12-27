@@ -68,6 +68,15 @@ clearly — nothing silently fakes success (unless the opt-in
   `call_once` initializer. Waits in `pthread_cond_wait` and
   `pthread_mutex_lock` still block without draining because the waiting
   thread may hold the mutex the queued block needs.
+- A blocking wait that the main thread parks in records itself so a watchdog
+  report can name it even though a blocked HLE call never completes a normal
+  recent-calls entry: crash reports append `<blocked> name (N ms, M queued
+  block(s) drained)` to the recent-calls list. Recorded waits: the
+  dispatch/POSIX latch waits above, `pthread_join`, `pthread_cond_wait` /
+  `std::condition_variable::wait`, `pthread_mutex_lock` /
+  `std::mutex::lock`, `pthread_rwlock_*`, `semaphore_wait`,
+  `mach_msg(receive)` and the once/guard initializer waits. `mach_msg`
+  receive loops also drain queued main-queue blocks while they wait.
 
 ## Swift
 

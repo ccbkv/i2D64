@@ -22,6 +22,18 @@ with no further HLE calls from any thread.
   during the wait is picked up, and each wake-up retries the wait before
   blocking again. `pthread_cond_wait`/`pthread_mutex_lock` still wait without
   draining (the waiting thread may hold the mutex the queued block needs).
+- **Blocked-call breadcrumb**: the first round-64 attempt still timed out, now
+  from a later `bili-universal` site whose last completed HLE call was
+  `objc_unsafeClaimAutoreleasedReturnValue`. A blocked HLE call never produces
+  a recent-calls entry, so the report could not name the wait. Blocking waits
+  on the main thread now record themselves (`i2d64_log::blocked_call`) and the
+  recent-calls list gains a trailing `<blocked> name (N ms, M queued block(s)
+  drained)` entry, covering the dispatch/POSIX latch waits,
+  `pthread_join`, `pthread_cond_wait` / `std::condition_variable::wait`,
+  `pthread_mutex_lock` / `std::mutex::lock`, `pthread_rwlock_*`,
+  `semaphore_wait`, `mach_msg(receive)` and the once/guard initializer waits.
+  `mach_msg` receive loops also drain queued main-queue blocks while waiting.
+- **Unit tests**: the blocked breadcrumb keeps a nested-wait stack.
 - **Unit tests**: a queued block whose entry is the `dispatch_semaphore_signal`
   HLE stub is drained inside the wait and releases it; a pumped wait still
   honours its deadline.

@@ -148,17 +148,23 @@ fn join(env: &mut Environment, regs: &mut Regs) {
     let returned = if pump {
         // The worker may be waiting for a block queued on the main queue;
         // keep draining it instead of parking in `join` forever.
-        loop {
+        i2d64_log::blocked_wait_enter("pthread_join");
+        let joined = loop {
             if worker.is_finished() {
                 break worker.join();
             }
             lock.reacquire(depth);
             let ran = super::drain_one_main_task(env);
+            if ran {
+                i2d64_log::note_blocked_pump();
+            }
             let _ = lock.release_all();
             if !ran {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-        }
+        };
+        i2d64_log::blocked_wait_leave();
+        joined
     } else {
         worker.join()
     };
@@ -271,10 +277,17 @@ pub(super) fn mutex_lock(env: &mut Environment, regs: &mut Regs) {
         result(regs, 0);
         return;
     }
+    let main = super::on_main_guest_thread(env);
+    if main {
+        i2d64_log::blocked_wait_enter("pthread_mutex_lock/std::mutex::lock");
+    }
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let code = unsafe { libc::pthread_mutex_lock(mutex.0.get()) };
     lock.reacquire(depth);
+    if main {
+        i2d64_log::blocked_wait_leave();
+    }
     result(regs, code);
 }
 
@@ -324,6 +337,7 @@ pub(super) fn wait(
     regs: &mut Regs,
     mutex_address: u64,
     deadline: Option<libc::timespec>,
+    label: &'static str,
 ) {
     if mutex_address == 0 {
         result(regs, libc::EINVAL);
@@ -331,6 +345,10 @@ pub(super) fn wait(
     }
     let mutex = mutex(env, mutex_address);
     let cond = condition(env, regs.x[0]);
+    let main = super::on_main_guest_thread(env);
+    if main {
+        i2d64_log::blocked_wait_enter(label);
+    }
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let code = unsafe {
@@ -340,11 +358,14 @@ pub(super) fn wait(
         }
     };
     lock.reacquire(depth);
+    if main {
+        i2d64_log::blocked_wait_leave();
+    }
     result(regs, code);
 }
 
 fn cond_wait(env: &mut Environment, regs: &mut Regs) {
-    wait(env, regs, regs.x[1], None);
+    wait(env, regs, regs.x[1], None, "pthread_cond_wait");
 }
 
 fn cond_timedwait(env: &mut Environment, regs: &mut Regs) {
@@ -357,7 +378,13 @@ fn cond_timedwait(env: &mut Environment, regs: &mut Regs) {
         tv_sec: unsafe { guest_read_u64(address) } as libc::time_t,
         tv_nsec: unsafe { guest_read_u64(address + 8) } as libc::c_long,
     };
-    wait(env, regs, regs.x[1], Some(deadline));
+    wait(
+        env,
+        regs,
+        regs.x[1],
+        Some(deadline),
+        "pthread_cond_timedwait",
+    );
 }
 
 fn cond_timedwait_relative(env: &mut Environment, regs: &mut Regs) {
@@ -382,7 +409,13 @@ fn cond_timedwait_relative(env: &mut Environment, regs: &mut Regs) {
         tv_sec: total as libc::time_t,
         tv_nsec: nanos as libc::c_long,
     };
-    wait(env, regs, regs.x[1], Some(deadline));
+    wait(
+        env,
+        regs,
+        regs.x[1],
+        Some(deadline),
+        "pthread_cond_timedwait_relative_np",
+    );
 }
 
 fn rwlock(env: &mut Environment, address: u64) -> Arc<NativeRwLock> {
@@ -421,10 +454,17 @@ fn rwlock_block(
         result(regs, 0);
         return;
     }
+    let main = super::on_main_guest_thread(env);
+    if main {
+        i2d64_log::blocked_wait_enter("pthread_rwlock_lock");
+    }
     let guard = env.lock.clone();
     let depth = guard.release_all();
     let code = unsafe { access(lock.0.get()) };
     guard.reacquire(depth);
+    if main {
+        i2d64_log::blocked_wait_leave();
+    }
     result(regs, code);
 }
 
@@ -456,7 +496,7 @@ fn rwlock_unlock(env: &mut Environment, regs: &mut Regs) {
 
 fn cpp_wait(env: &mut Environment, regs: &mut Regs) {
     let mutex = unsafe { guest_read_u64(regs.x[1]) };
-    wait(env, regs, mutex, None);
+    wait(env, regs, mutex, None, "std::condition_variable::wait");
 }
 
 fn cpp_timedwait(env: &mut Environment, regs: &mut Regs) {
@@ -466,7 +506,13 @@ fn cpp_timedwait(env: &mut Environment, regs: &mut Regs) {
         tv_sec: (ns / 1_000_000_000) as libc::time_t,
         tv_nsec: (ns % 1_000_000_000) as libc::c_long,
     };
-    wait(env, regs, mutex, Some(deadline));
+    wait(
+        env,
+        regs,
+        mutex,
+        Some(deadline),
+        "std::condition_variable::__do_timed_wait",
+    );
 }
 
 pub(crate) fn register(table: &mut Vec<(&'static str, HostFn)>) {
