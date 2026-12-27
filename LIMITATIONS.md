@@ -56,6 +56,19 @@ clearly — nothing silently fakes success (unless the opt-in
 - Byte-range record locking (`F_GETLK`/`F_SETLK`) returns ENOSYS.
 - `sigsuspend` returns EINTR immediately (no signal can wake it).
 
+## GCD & threads
+
+- `dispatch_async` blocks are all queued on the main queue and drained on the
+  frame tick (the R59 per-queue workers were reverted for frame-time cost).
+  To keep start-up code that dispatches work and then blocks waiting for it
+  from deadlocking before the first tick, the main guest thread now drains
+  queued blocks while blocked in `dispatch_semaphore_wait`,
+  `dispatch_group_wait`, `sem_wait`/`sem_timedwait`, `pthread_join`, and while
+  another thread owns a `dispatch_once`/`__cxa_guard_acquire` or libc++
+  `call_once` initializer. Waits in `pthread_cond_wait` and
+  `pthread_mutex_lock` still block without draining because the waiting
+  thread may hold the mutex the queued block needs.
+
 ## Swift
 
 - `libswiftCore` and `libswift_Concurrency` are routed to HLE, so only the

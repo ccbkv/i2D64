@@ -142,9 +142,26 @@ fn join(env: &mut Environment, regs: &mut Regs) {
         result(regs, libc::ESRCH);
         return;
     };
+    let pump = super::on_main_guest_thread(env);
     let lock = env.lock.clone();
     let depth = lock.release_all();
-    let returned = worker.join();
+    let returned = if pump {
+        // The worker may be waiting for a block queued on the main queue;
+        // keep draining it instead of parking in `join` forever.
+        loop {
+            if worker.is_finished() {
+                break worker.join();
+            }
+            lock.reacquire(depth);
+            let ran = super::drain_one_main_task(env);
+            let _ = lock.release_all();
+            if !ran {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    } else {
+        worker.join()
+    };
     lock.reacquire(depth);
     match returned {
         Ok(Ok(value)) => {

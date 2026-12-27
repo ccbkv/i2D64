@@ -595,6 +595,7 @@ struct Latch {
     cond: Condvar,
 }
 
+#[derive(Clone, Copy)]
 enum Wait {
     Try,
     Forever,
@@ -746,10 +747,8 @@ fn s_sem_wait(env: &mut Environment, regs: &mut Regs) {
         crate::fail(env, regs, DARWIN_EINVAL);
         return;
     };
-    let lock = env.lock.clone();
-    let depth = lock.release_all();
-    let acquired = latch.take(Wait::Forever);
-    lock.reacquire(depth);
+    let pump = on_main_guest_thread(env);
+    let acquired = wait_pumping_main_queue(env, Wait::Forever, pump, |wait| latch.take(wait));
     if acquired {
         regs.set_ret_i32(0);
     } else {
@@ -792,10 +791,8 @@ fn s_sem_timedwait(env: &mut Environment, regs: &mut Regs) {
     } else {
         Wait::Until(Instant::now() + Duration::from_nanos((deadline_ns - now_ns) as u64))
     };
-    let lock = env.lock.clone();
-    let depth = lock.release_all();
-    let acquired = latch.take(wait);
-    lock.reacquire(depth);
+    let pump = on_main_guest_thread(env);
+    let acquired = wait_pumping_main_queue(env, wait, pump, |wait| latch.take(wait));
     if acquired {
         regs.set_ret_i32(0);
     } else {
@@ -842,10 +839,8 @@ pub fn s_dispatch_semaphore_wait(env: &mut Environment, regs: &mut Regs) {
         return;
     };
     let wait = dispatch_wait_kind(timeout);
-    let lock = env.lock.clone();
-    let depth = lock.release_all();
-    let acquired = latch.take(wait);
-    lock.reacquire(depth);
+    let pump = on_main_guest_thread(env);
+    let acquired = wait_pumping_main_queue(env, wait, pump, |wait| latch.take(wait));
     // 0 = acquired; non-zero = timed out (DISPATCH_TIME_NOW try-waits must
     // stay distinguishable from success).
     regs.set_ret_int(if acquired {
@@ -940,10 +935,8 @@ pub fn s_dispatch_group_wait(env: &mut Environment, regs: &mut Regs) {
         return;
     };
     let wait = dispatch_wait_kind(timeout);
-    let lock = env.lock.clone();
-    let depth = lock.release_all();
-    let done = group.latch.wait_zero(wait);
-    lock.reacquire(depth);
+    let pump = on_main_guest_thread(env);
+    let done = wait_pumping_main_queue(env, wait, pump, |wait| group.latch.wait_zero(wait));
     regs.set_ret_int(if done {
         0
     } else if timeout == 0 {
@@ -980,6 +973,75 @@ fn monotonic_ns() -> u64 {
             return 0;
         }
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+}
+
+/// Slice used by a main-thread wait that must notice queued main-queue work.
+/// A waiter wakes immediately when its latch is signalled; the slice only
+/// bounds the worst case for a task enqueued by a worker during the wait.
+const WAIT_PUMP_SLICE: Duration = Duration::from_millis(1);
+
+/// Is the current guest thread the emulated main thread?
+pub(super) fn on_main_guest_thread(env: &Environment) -> bool {
+    env.threads.current().is_some_and(|thread| thread.is_main)
+}
+
+/// Wait for `attempt` (a latch take, group zero check, ...) while running
+/// queued main-queue work on the main guest thread.
+///
+/// Every `dispatch_async` in this runtime funnels its block through the main
+/// queue and otherwise only runs it on a frame tick; the R59 experiment that
+/// gave background queues dedicated workers was reverted because threads plus
+/// the shared environment lock cost too much frame time in Minecraft. Code
+/// that dispatches work and then blocks waiting for it (common while an app
+/// starts up, before the first frame tick) would deadlock. Draining its own
+/// queue while the main thread waits restores that ordering without adding
+/// worker threads or per-frame cost. Non-main threads keep the original
+/// blocking wait.
+fn wait_pumping_main_queue(
+    env: &mut Environment,
+    wait: Wait,
+    pump: bool,
+    mut attempt: impl FnMut(Wait) -> bool,
+) -> bool {
+    if !pump || matches!(wait, Wait::Try) {
+        let lock = env.lock.clone();
+        let depth = lock.release_all();
+        let result = attempt(wait);
+        lock.reacquire(depth);
+        return result;
+    }
+    let deadline = match wait {
+        Wait::Forever => None,
+        Wait::Until(deadline) => Some(deadline),
+        Wait::Try => unreachable!(),
+    };
+    loop {
+        if attempt(Wait::Try) {
+            return true;
+        }
+        if drain_one_main_task(env) {
+            i2d64_log::log_once!(
+                "[dispatch] main thread drained a queued block while blocked in a wait"
+            );
+            continue;
+        }
+        let now = Instant::now();
+        if let Some(deadline) = deadline {
+            if now >= deadline {
+                return false;
+            }
+        }
+        let slice = deadline
+            .map(|deadline| (deadline - now).min(WAIT_PUMP_SLICE))
+            .unwrap_or(WAIT_PUMP_SLICE);
+        let lock = env.lock.clone();
+        let depth = lock.release_all();
+        let acquired = attempt(Wait::Until(now + slice));
+        lock.reacquire(depth);
+        if acquired {
+            return true;
+        }
     }
 }
 
@@ -2457,6 +2519,9 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
         let depth = env.lock.release_all();
         std::thread::sleep(std::time::Duration::from_millis(1));
         env.lock.reacquire(depth);
+        if on_main_guest_thread(env) {
+            drain_one_main_task(env);
+        }
     }) {
         Ok(true) => {}
         Ok(false) => return,
@@ -2692,15 +2757,24 @@ fn claim_initializer(
         if initializer.owner == owner {
             env.stop_with_report("Recursive initialization", regs);
         }
+        let pump = on_main_guest_thread(env);
+        let slice = if pump {
+            WAIT_PUMP_SLICE
+        } else {
+            Duration::from_millis(100)
+        };
         let lock = env.lock.clone();
         let depth = lock.release_all();
         let done = initializer.done.lock().unwrap_or_else(|e| e.into_inner());
         let _ = initializer
             .ready
-            .wait_timeout_while(done, Duration::from_millis(100), |done| !*done);
+            .wait_timeout_while(done, slice, |done| !*done);
         lock.reacquire(depth);
         if env.exit_requested() {
             env.stop_with_report("Guest stopped during initialization", regs);
+        }
+        if pump {
+            drain_one_main_task(env);
         }
     }
 }
@@ -8296,6 +8370,51 @@ mod semaphore_tests {
         regs.x[0] = sem;
         s_sem_destroy(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn main_thread_wait_drains_queued_main_queue_work() {
+        let mut env = env();
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+        let signal = env
+            .host_stub_for_symbol("dispatch_semaphore_signal")
+            .expect("dispatch_semaphore_signal host stub");
+        let mut regs = Regs::new();
+        s_dispatch_semaphore_create(&mut env, &mut regs);
+        let sem = regs.x[0];
+        crate::state(&mut env)
+            .dispatch
+            .main_queue_tasks
+            .push_back(QueuedBlock {
+                block_or_ctx: sem,
+                func: Some(signal),
+            });
+        let latch = crate::state(&mut env)
+            .dispatch
+            .sems
+            .get(&sem)
+            .cloned()
+            .expect("semaphore latch");
+        let acquired =
+            wait_pumping_main_queue(&mut env, Wait::Forever, true, |wait| latch.take(wait));
+        assert!(acquired, "the queued signal block must run while waiting");
+        assert!(crate::state(&mut env).dispatch.main_queue_tasks.is_empty());
+    }
+
+    #[test]
+    fn pumped_wait_still_honours_its_deadline() {
+        let mut env = env();
+        let latch = Latch::new(0);
+        let started = Instant::now();
+        let acquired = wait_pumping_main_queue(
+            &mut env,
+            Wait::Until(started + Duration::from_millis(5)),
+            true,
+            |wait| latch.take(wait),
+        );
+        assert!(!acquired);
+        assert!(started.elapsed() >= Duration::from_millis(5));
     }
 }
 

@@ -1,3 +1,31 @@
+## Round 64 — main-thread GCD waits drain queued blocks
+
+BiliBili 8.89.0 with the BiliBiliMD tweaks stopped hitting unimplemented Swift
+symbols, but then stalled before the first frame; the Android watchdog
+reported "Boot timed out after 60 seconds without guest activity or a visible
+frame". The last completed HLE call was `dispatch_once` from `bili-universal`,
+with no further HLE calls from any thread.
+
+- **Main-thread waits pump the main queue**
+  (`crates/i2d64-hle/src/dispatch_pthread.rs`): every `dispatch_async` in this
+  runtime is funneled through `main_queue_tasks` and otherwise only drained on
+  a frame tick (R59's per-queue worker threads were reverted in R60 for
+  frame-time cost in Minecraft). App start-up that dispatches background work
+  and then blocks waiting for it - a pattern that runs inside
+  `application:didFinishLaunchingWithOptions:` before the interactive loop
+  starts - therefore deadlocked. The main guest thread now drains one queued
+  block at a time while blocked in `dispatch_semaphore_wait`,
+  `dispatch_group_wait`, POSIX `sem_wait`/`sem_timedwait`, `pthread_join`, and
+  while another thread owns a `dispatch_once` / `__cxa_guard_acquire` or
+  libc++ `call_once` initializer. Non-main waits keep the original blocking
+  path; main-thread waits are sliced at 1 ms so work enqueued by a worker
+  during the wait is picked up, and each wake-up retries the wait before
+  blocking again. `pthread_cond_wait`/`pthread_mutex_lock` still wait without
+  draining (the waiting thread may hold the mutex the queued block needs).
+- **Unit tests**: a queued block whose entry is the `dispatch_semaphore_signal`
+  HLE stub is drained inside the wait and releases it; a pumped wait still
+  honours its deadline.
+
 ## Round 63 — Swift String values and `StringProtocol.components(separatedBy:)`
 
 BiliBili 8.89.0 with the BiliBiliMD/ElleKit tweaks crashed on start-up with
