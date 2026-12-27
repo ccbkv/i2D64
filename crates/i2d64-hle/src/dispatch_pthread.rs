@@ -487,7 +487,7 @@ pub fn s_dispatch_once(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let predicate = unsafe { AtomicU64::from_ptr(pred as *mut u64) };
-    if claim_initializer(env, regs, pred, || {
+    if claim_initializer(env, regs, pred, "dispatch_once", || {
         predicate.load(Ordering::Acquire) == u64::MAX
     }) {
         invoke_objc_block(env, block);
@@ -506,7 +506,7 @@ pub fn s_dispatch_once_f(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let predicate = unsafe { AtomicU64::from_ptr(pred as *mut u64) };
-    if claim_initializer(env, regs, pred, || {
+    if claim_initializer(env, regs, pred, "dispatch_once_f", || {
         predicate.load(Ordering::Acquire) == u64::MAX
     }) {
         if func >= 0x10000 {
@@ -748,7 +748,7 @@ fn s_sem_wait(env: &mut Environment, regs: &mut Regs) {
         return;
     };
     let pump = on_main_guest_thread(env);
-    let acquired = wait_pumping_main_queue(env, Wait::Forever, pump, "sem_wait", |wait| {
+    let acquired = wait_pumping_main_queue(env, Wait::Forever, pump, "sem_wait", regs.pc, |wait| {
         latch.take(wait)
     });
     if acquired {
@@ -794,8 +794,9 @@ fn s_sem_timedwait(env: &mut Environment, regs: &mut Regs) {
         Wait::Until(Instant::now() + Duration::from_nanos((deadline_ns - now_ns) as u64))
     };
     let pump = on_main_guest_thread(env);
-    let acquired =
-        wait_pumping_main_queue(env, wait, pump, "sem_timedwait", |wait| latch.take(wait));
+    let acquired = wait_pumping_main_queue(env, wait, pump, "sem_timedwait", regs.pc, |wait| {
+        latch.take(wait)
+    });
     if acquired {
         regs.set_ret_i32(0);
     } else {
@@ -843,9 +844,14 @@ pub fn s_dispatch_semaphore_wait(env: &mut Environment, regs: &mut Regs) {
     };
     let wait = dispatch_wait_kind(timeout);
     let pump = on_main_guest_thread(env);
-    let acquired = wait_pumping_main_queue(env, wait, pump, "dispatch_semaphore_wait", |wait| {
-        latch.take(wait)
-    });
+    let acquired = wait_pumping_main_queue(
+        env,
+        wait,
+        pump,
+        "dispatch_semaphore_wait",
+        regs.pc,
+        |wait| latch.take(wait),
+    );
     // 0 = acquired; non-zero = timed out (DISPATCH_TIME_NOW try-waits must
     // stay distinguishable from success).
     regs.set_ret_int(if acquired {
@@ -941,7 +947,7 @@ pub fn s_dispatch_group_wait(env: &mut Environment, regs: &mut Regs) {
     };
     let wait = dispatch_wait_kind(timeout);
     let pump = on_main_guest_thread(env);
-    let done = wait_pumping_main_queue(env, wait, pump, "dispatch_group_wait", |wait| {
+    let done = wait_pumping_main_queue(env, wait, pump, "dispatch_group_wait", regs.pc, |wait| {
         group.latch.wait_zero(wait)
     });
     regs.set_ret_int(if done {
@@ -1010,13 +1016,22 @@ fn wait_pumping_main_queue(
     wait: Wait,
     pump: bool,
     label: &'static str,
+    pc: u64,
     mut attempt: impl FnMut(Wait) -> bool,
 ) -> bool {
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
     if !pump || matches!(wait, Wait::Try) {
+        let blocking = !matches!(wait, Wait::Try);
+        if blocking {
+            i2d64_log::blocked_wait_enter(label, pc, tid);
+        }
         let lock = env.lock.clone();
         let depth = lock.release_all();
         let result = attempt(wait);
         lock.reacquire(depth);
+        if blocking {
+            i2d64_log::blocked_wait_leave();
+        }
         return result;
     }
     let deadline = match wait {
@@ -1024,14 +1039,14 @@ fn wait_pumping_main_queue(
         Wait::Until(deadline) => Some(deadline),
         Wait::Try => unreachable!(),
     };
-    i2d64_log::blocked_wait_enter(label);
+    i2d64_log::blocked_wait_enter(label, pc, tid);
     loop {
         if attempt(Wait::Try) {
             i2d64_log::blocked_wait_leave();
             return true;
         }
         if drain_one_main_task(env) {
-            i2d64_log::note_blocked_pump();
+            i2d64_log::note_blocked_pump(tid);
             i2d64_log::log_once!(
                 "[dispatch] main thread drained a queued block while blocked in a wait"
             );
@@ -1183,7 +1198,7 @@ pub fn s_pthread_once(env: &mut Environment, regs: &mut Regs) {
     }
     const DARWIN_ONCE_DONE: u64 = 0x4f4e_4345;
     let signature = unsafe { AtomicU64::from_ptr(once_control as *mut u64) };
-    if claim_initializer(env, regs, once_control, || {
+    if claim_initializer(env, regs, once_control, "pthread_once", || {
         signature.load(Ordering::Acquire) == DARWIN_ONCE_DONE
     }) {
         let mut call_regs = Regs::new();
@@ -2529,16 +2544,14 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     match claim_once_flag(flag, ONCE_INIT_TIMEOUT, || {
         // Sleep outside the env lock so the initializer can make
         // progress (it needs the env lock for every HLE call).
-        let main = on_main_guest_thread(env);
-        if main {
-            i2d64_log::blocked_wait_enter("call_once");
-        }
+        let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+        i2d64_log::blocked_wait_enter("call_once", regs.pc, tid);
         let depth = env.lock.release_all();
         std::thread::sleep(std::time::Duration::from_millis(1));
         env.lock.reacquire(depth);
-        if main {
-            i2d64_log::blocked_wait_leave();
-            drain_one_main_task(env);
+        i2d64_log::blocked_wait_leave();
+        if on_main_guest_thread(env) && drain_one_main_task(env) {
+            i2d64_log::note_blocked_pump(tid);
         }
     }) {
         Ok(true) => {}
@@ -2753,6 +2766,7 @@ fn claim_initializer(
     env: &mut Environment,
     regs: &Regs,
     address: GuestUSize,
+    label: &'static str,
     is_done: impl Fn() -> bool,
 ) -> bool {
     let owner = std::thread::current().id();
@@ -2776,6 +2790,7 @@ fn claim_initializer(
             env.stop_with_report("Recursive initialization", regs);
         }
         let pump = on_main_guest_thread(env);
+        let tid = i2d64_core::thread::current_guest_thread_id() as u32;
         let slice = if pump {
             WAIT_PUMP_SLICE
         } else {
@@ -2783,22 +2798,18 @@ fn claim_initializer(
         };
         let lock = env.lock.clone();
         let depth = lock.release_all();
-        if pump {
-            i2d64_log::blocked_wait_enter("dispatch_once/__cxa_guard_acquire");
-        }
+        i2d64_log::blocked_wait_enter(label, regs.pc, tid);
         let done = initializer.done.lock().unwrap_or_else(|e| e.into_inner());
         let _ = initializer
             .ready
             .wait_timeout_while(done, slice, |done| !*done);
         lock.reacquire(depth);
-        if pump {
-            i2d64_log::blocked_wait_leave();
-        }
+        i2d64_log::blocked_wait_leave();
         if env.exit_requested() {
             env.stop_with_report("Guest stopped during initialization", regs);
         }
-        if pump {
-            drain_one_main_task(env);
+        if pump && drain_one_main_task(env) {
+            i2d64_log::note_blocked_pump(tid);
         }
     }
 }
@@ -2813,7 +2824,7 @@ fn finish_initializer(env: &mut Environment, address: GuestUSize) {
 pub fn s_cxa_guard_acquire(env: &mut Environment, regs: &mut Regs) {
     let guard = regs.arg_int(0);
     let acquired = guard != 0
-        && claim_initializer(env, regs, guard, || {
+        && claim_initializer(env, regs, guard, "__cxa_guard_acquire", || {
             unsafe { AtomicU8::from_ptr(guard as *mut u8) }.load(Ordering::Acquire) != 0
         });
     regs.set_ret_bool(acquired);
@@ -8425,6 +8436,7 @@ mod semaphore_tests {
             Wait::Forever,
             true,
             "test_semaphore_wait",
+            0,
             |wait| latch.take(wait),
         );
         assert!(acquired, "the queued signal block must run while waiting");
@@ -8441,6 +8453,7 @@ mod semaphore_tests {
             Wait::Until(started + Duration::from_millis(5)),
             true,
             "test_semaphore_wait",
+            0,
             |wait| latch.take(wait),
         );
         assert!(!acquired);

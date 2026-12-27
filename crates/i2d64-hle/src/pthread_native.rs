@@ -143,12 +143,13 @@ fn join(env: &mut Environment, regs: &mut Regs) {
         return;
     };
     let pump = super::on_main_guest_thread(env);
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let returned = if pump {
         // The worker may be waiting for a block queued on the main queue;
         // keep draining it instead of parking in `join` forever.
-        i2d64_log::blocked_wait_enter("pthread_join");
+        i2d64_log::blocked_wait_enter("pthread_join", regs.pc, tid);
         let joined = loop {
             if worker.is_finished() {
                 break worker.join();
@@ -156,7 +157,7 @@ fn join(env: &mut Environment, regs: &mut Regs) {
             lock.reacquire(depth);
             let ran = super::drain_one_main_task(env);
             if ran {
-                i2d64_log::note_blocked_pump();
+                i2d64_log::note_blocked_pump(tid);
             }
             let _ = lock.release_all();
             if !ran {
@@ -166,7 +167,10 @@ fn join(env: &mut Environment, regs: &mut Regs) {
         i2d64_log::blocked_wait_leave();
         joined
     } else {
-        worker.join()
+        i2d64_log::blocked_wait_enter("pthread_join", regs.pc, tid);
+        let joined = worker.join();
+        i2d64_log::blocked_wait_leave();
+        joined
     };
     lock.reacquire(depth);
     match returned {
@@ -277,17 +281,13 @@ pub(super) fn mutex_lock(env: &mut Environment, regs: &mut Regs) {
         result(regs, 0);
         return;
     }
-    let main = super::on_main_guest_thread(env);
-    if main {
-        i2d64_log::blocked_wait_enter("pthread_mutex_lock/std::mutex::lock");
-    }
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter("pthread_mutex_lock/std::mutex::lock", regs.pc, tid);
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let code = unsafe { libc::pthread_mutex_lock(mutex.0.get()) };
     lock.reacquire(depth);
-    if main {
-        i2d64_log::blocked_wait_leave();
-    }
+    i2d64_log::blocked_wait_leave();
     result(regs, code);
 }
 
@@ -345,10 +345,8 @@ pub(super) fn wait(
     }
     let mutex = mutex(env, mutex_address);
     let cond = condition(env, regs.x[0]);
-    let main = super::on_main_guest_thread(env);
-    if main {
-        i2d64_log::blocked_wait_enter(label);
-    }
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter(label, regs.pc, tid);
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let code = unsafe {
@@ -358,9 +356,7 @@ pub(super) fn wait(
         }
     };
     lock.reacquire(depth);
-    if main {
-        i2d64_log::blocked_wait_leave();
-    }
+    i2d64_log::blocked_wait_leave();
     result(regs, code);
 }
 
@@ -454,17 +450,13 @@ fn rwlock_block(
         result(regs, 0);
         return;
     }
-    let main = super::on_main_guest_thread(env);
-    if main {
-        i2d64_log::blocked_wait_enter("pthread_rwlock_lock");
-    }
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter("pthread_rwlock_lock", regs.pc, tid);
     let guard = env.lock.clone();
     let depth = guard.release_all();
     let code = unsafe { access(lock.0.get()) };
     guard.reacquire(depth);
-    if main {
-        i2d64_log::blocked_wait_leave();
-    }
+    i2d64_log::blocked_wait_leave();
     result(regs, code);
 }
 

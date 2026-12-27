@@ -1,4 +1,4 @@
-## Round 64 — main-thread GCD waits drain queued blocks
+## Round 64 — main-thread GCD waits drain queued blocks; blocked-wait breadcrumbs
 
 BiliBili 8.89.0 with the BiliBiliMD tweaks stopped hitting unimplemented Swift
 symbols, but then stalled before the first frame; the Android watchdog
@@ -24,16 +24,24 @@ with no further HLE calls from any thread.
   draining (the waiting thread may hold the mutex the queued block needs).
 - **Blocked-call breadcrumb**: the first round-64 attempt still timed out, now
   from a later `bili-universal` site whose last completed HLE call was
-  `objc_unsafeClaimAutoreleasedReturnValue`. A blocked HLE call never produces
-  a recent-calls entry, so the report could not name the wait. Blocking waits
-  on the main thread now record themselves (`i2d64_log::blocked_call`) and the
-  recent-calls list gains a trailing `<blocked> name (N ms, M queued block(s)
-  drained)` entry, covering the dispatch/POSIX latch waits,
-  `pthread_join`, `pthread_cond_wait` / `std::condition_variable::wait`,
-  `pthread_mutex_lock` / `std::mutex::lock`, `pthread_rwlock_*`,
-  `semaphore_wait`, `mach_msg(receive)` and the once/guard initializer waits.
-  `mach_msg` receive loops also drain queued main-queue blocks while waiting.
-- **Unit tests**: the blocked breadcrumb keeps a nested-wait stack.
+  `objc_unsafeClaimAutoreleasedReturnValue`; the next report named the wait as
+  `<blocked> dispatch_semaphore_wait` with one drained block, so the signal
+  is not coming from a queued main-queue block. A blocked HLE call never
+  produces a normal recent-calls entry, so every guest thread that parks in a
+  blocking wait now records itself (`i2d64_log::blocked_wait_enter/leave`) and
+  the recent-calls list gains trailing `<blocked> [tid N] name (pc 0x..)
+  (N ms, M queued block(s) drained)` entries - main thread first, then workers,
+  each with its own drained-block count. Covered waits: the dispatch/POSIX
+  latch waits, `pthread_join`, `pthread_cond_wait` /
+  `std::condition_variable::wait`, `pthread_mutex_lock` /
+  `std::mutex::lock`, `pthread_rwlock_*`, `semaphore_wait`, `mach_msg(receive)`
+  and the once/guard initializer waits. `mach_msg` receive loops also drain
+  queued main-queue blocks while waiting. A bug where an empty traced-call ring
+  plus a blocked wait suppressed the always-on fast ring (the report showed
+  only `<blocked>`) is fixed: the rich list is only enriched when it has
+  entries, so the report falls back to the fast ring as before.
+- **Unit tests**: the blocked breadcrumb keeps a nested-wait stack and reports
+  the main thread plus a worker thread.
 - **Unit tests**: a queued block whose entry is the `dispatch_semaphore_signal`
   HLE stub is drained inside the wait and releases it; a pumped wait still
   honours its deadline.

@@ -11845,16 +11845,19 @@ fn s_semaphore_signal_all(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(mach_semaphore_signal(env, regs.arg_u32(0), true));
 }
 
-fn mach_semaphore_wait(env: &mut Environment, port: u32, deadline: Option<Instant>) -> u64 {
+fn mach_semaphore_wait(
+    env: &mut Environment,
+    port: u32,
+    deadline: Option<Instant>,
+    pc: u64,
+) -> u64 {
     const KERN_ABORTED: u64 = 14;
     const KERN_OPERATION_TIMED_OUT: u64 = 49;
     let Some(semaphore) = state(env).libc.mach_semaphores.get(&port).cloned() else {
         return KERN_INVALID_ARGUMENT;
     };
-    let main = crate::dispatch_pthread::on_main_guest_thread(env);
-    if main {
-        i2d64_log::blocked_wait_enter("semaphore_wait");
-    }
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter("semaphore_wait", pc, tid);
     let lock = env.lock.clone();
     let mut value = semaphore.value.lock().unwrap_or_else(|e| e.into_inner());
     let broadcast = value.broadcast;
@@ -11884,14 +11887,12 @@ fn mach_semaphore_wait(env: &mut Environment, port: u32, deadline: Option<Instan
     };
     drop(value);
     lock.reacquire(depth);
-    if main {
-        i2d64_log::blocked_wait_leave();
-    }
+    i2d64_log::blocked_wait_leave();
     result
 }
 
 fn s_semaphore_wait(env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(mach_semaphore_wait(env, regs.arg_u32(0), None));
+    regs.set_ret_int(mach_semaphore_wait(env, regs.arg_u32(0), None, regs.pc));
 }
 
 fn s_semaphore_timedwait(env: &mut Environment, regs: &mut Regs) {
@@ -11903,7 +11904,12 @@ fn s_semaphore_timedwait(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let deadline = Instant::now() + Duration::new(seconds.into(), nanos);
-    regs.set_ret_int(mach_semaphore_wait(env, regs.arg_u32(0), Some(deadline)));
+    regs.set_ret_int(mach_semaphore_wait(
+        env,
+        regs.arg_u32(0),
+        Some(deadline),
+        regs.pc,
+    ));
 }
 
 fn s_semaphore_wait_signal(env: &mut Environment, regs: &mut Regs) {
@@ -11914,7 +11920,7 @@ fn s_semaphore_wait_signal(env: &mut Environment, regs: &mut Regs) {
     }
     let signaled = mach_semaphore_signal(env, regs.arg_u32(1), false);
     let result = if signaled == 0 {
-        mach_semaphore_wait(env, wait_port, None)
+        mach_semaphore_wait(env, wait_port, None, regs.pc)
     } else {
         signaled
     };
@@ -12034,19 +12040,17 @@ fn s_mach_msg(env: &mut Environment, regs: &mut Regs) {
             regs.set_ret_u32(RCV_TIMED_OUT);
             return;
         }
-        let main = crate::dispatch_pthread::on_main_guest_thread(env);
-        if main {
-            i2d64_log::blocked_wait_enter("mach_msg(receive)");
-        }
+        let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+        i2d64_log::blocked_wait_enter("mach_msg(receive)", regs.pc, tid);
         let lock = env.lock.clone();
         let depth = lock.release_all();
         std::thread::sleep(wait);
         lock.reacquire(depth);
-        if main {
-            i2d64_log::blocked_wait_leave();
-            if crate::dispatch_pthread::drain_one_main_task(env) {
-                i2d64_log::note_blocked_pump();
-            }
+        i2d64_log::blocked_wait_leave();
+        if crate::dispatch_pthread::on_main_guest_thread(env)
+            && crate::dispatch_pthread::drain_one_main_task(env)
+        {
+            i2d64_log::note_blocked_pump(tid);
         }
     }
 }

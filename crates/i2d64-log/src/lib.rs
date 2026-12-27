@@ -353,60 +353,121 @@ pub fn recent_calls_fast() -> Vec<String> {
             aux >> 32
         ));
     }
-    if let Some(blocked) = blocked_call() {
-        out.push(blocked);
-    }
+    out.extend(blocked_calls());
     out
 }
 
-// ---- blocked main-thread HLE wait breadcrumb ------------------------------
+// ---- blocked HLE wait breadcrumbs -----------------------------------------
 //
 // A blocking HLE call never completes, so it never enters the recent-calls
 // ring; a watchdog report would only show the call *before* the block. The
 // waiting handlers (dispatch_semaphore_wait, pthread_cond_wait, ...) record
-// themselves here while they park so crash reports can name the call the main
-// thread is stuck in. Only the emulated main thread records; nested waits
-// keep a small per-thread stack and publish the top entry.
+// themselves here while they park, so crash reports can name every guest
+// thread asleep in an HLE wait (the main thread and its workers - a deadlock
+// chain shows up as two waits that should have been releasing each other).
+// Nested waits keep a per-thread stack; the published entry for a guest
+// thread is its innermost wait.
+#[derive(Clone, Copy)]
+struct BlockedWait {
+    label: &'static str,
+    pc: u64,
+    tid: u32,
+    since_ms: u64,
+    pumps: u64,
+}
 thread_local! {
-    static BLOCKED_WAITS: std::cell::RefCell<Vec<(&'static str, u64)>> =
+    static BLOCKED_WAITS: std::cell::RefCell<Vec<BlockedWait>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
-static BLOCKED_WAIT: Mutex<Option<(&'static str, u64)>> = Mutex::new(None);
-static BLOCKED_PUMPS: AtomicU64 = AtomicU64::new(0);
+static BLOCKED_THREADS: Mutex<std::collections::BTreeMap<u32, BlockedWait>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
-fn publish_blocked_wait() {
+fn publish_blocked_wait(fallback_tid: Option<u32>) {
     let top = BLOCKED_WAITS.with(|stack| stack.borrow().last().copied());
-    *BLOCKED_WAIT.lock().unwrap_or_else(|e| e.into_inner()) = top;
+    let mut threads = BLOCKED_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    match top {
+        Some(frame) => {
+            threads.insert(frame.tid, frame);
+        }
+        None => {
+            if let Some(tid) = fallback_tid {
+                threads.remove(&tid);
+            }
+        }
+    }
 }
 
-/// Record that the main guest thread is about to park in `label`.
-pub fn blocked_wait_enter(label: &'static str) {
-    BLOCKED_WAITS.with(|stack| stack.borrow_mut().push((label, now_ms())));
-    publish_blocked_wait();
+/// Record that guest thread `tid` is about to park in `label`.
+pub fn blocked_wait_enter(label: &'static str, pc: u64, tid: u32) {
+    let frame = BlockedWait {
+        label,
+        pc,
+        tid,
+        since_ms: now_ms(),
+        pumps: 0,
+    };
+    BLOCKED_WAITS.with(|stack| stack.borrow_mut().push(frame));
+    publish_blocked_wait(None);
 }
 
 /// Drop the record after the wait returns.
 pub fn blocked_wait_leave() {
-    BLOCKED_WAITS.with(|stack| {
-        stack.borrow_mut().pop();
+    let popped = BLOCKED_WAITS.with(|stack| stack.borrow_mut().pop());
+    if let Some(popped) = popped {
+        publish_blocked_wait(Some(popped.tid));
+    }
+}
+
+/// Count a queued main-queue block executed while guest thread `tid` waits.
+pub fn note_blocked_pump(tid: u32) {
+    let updated = BLOCKED_WAITS.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if let Some(top) = stack.last_mut() {
+            if top.tid == tid {
+                top.pumps = top.pumps.saturating_add(1);
+                return Some(*top);
+            }
+        }
+        None
     });
-    publish_blocked_wait();
+    if let Some(frame) = updated {
+        BLOCKED_THREADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tid, frame);
+    }
 }
 
-/// Count a queued main-queue block executed while the main thread was waiting.
-pub fn note_blocked_pump() {
-    BLOCKED_PUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The main guest thread's current blocking wait, phrased as a recent-call
-/// entry: `<blocked> name (N ms, M queued block(s) drained)`.
-pub fn blocked_call() -> Option<String> {
-    let (label, since) = (*BLOCKED_WAIT.lock().unwrap_or_else(|e| e.into_inner()))?;
-    let pumps = BLOCKED_PUMPS.load(std::sync::atomic::Ordering::Relaxed);
-    Some(format!(
-        "<blocked> {label} ({} ms, {pumps} queued block(s) drained)",
-        now_ms().saturating_sub(since)
-    ))
+/// Every guest thread currently parked in an HLE wait, phrased as recent-call
+/// entries: the main thread first, then the longest-waiting workers, e.g.
+/// `<blocked> [tid 1] dispatch_semaphore_wait (pc 0x..., 60221 ms, 1 queued
+/// block(s) drained)`.
+pub fn blocked_calls() -> Vec<String> {
+    let mut frames: Vec<BlockedWait> = BLOCKED_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .copied()
+        .collect();
+    frames.sort_by_key(|frame| (frame.tid != 1, frame.since_ms));
+    frames
+        .into_iter()
+        .take(8)
+        .map(|frame| {
+            let pc = if frame.pc != 0 {
+                format!(" (pc {:#x})", frame.pc)
+            } else {
+                String::new()
+            };
+            format!(
+                "<blocked> [tid {}] {}{pc} ({} ms, {} queued block(s) drained)",
+                frame.tid,
+                frame.label,
+                now_ms().saturating_sub(frame.since_ms),
+                frame.pumps
+            )
+        })
+        .collect()
 }
 
 /// Fast-path flags: `debug_enabled`/`record_call` are called on very hot
@@ -717,8 +778,11 @@ pub fn recent_calls() -> Vec<String> {
     let mut out =
         with_logger(|logger| logger.calls.iter().map(|c| c.compact()).collect::<Vec<_>>())
             .unwrap_or_default();
-    if let Some(blocked) = blocked_call() {
-        out.push(blocked);
+    // Only enrich a real traced list; an empty list must stay empty so the
+    // crash report falls back to recent_calls_fast(), which carries the
+    // always-on breadcrumbs (and appends the blocked wait itself).
+    if !out.is_empty() {
+        out.extend(blocked_calls());
     }
     out
 }
@@ -740,8 +804,10 @@ pub fn clear_buffers() {
         logger.call_repeat_count = 0;
     });
     BLOCKED_WAITS.with(|stack| stack.borrow_mut().clear());
-    *BLOCKED_WAIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    BLOCKED_PUMPS.store(0, std::sync::atomic::Ordering::Relaxed);
+    BLOCKED_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// `log!`-style macro for errors: things that should not happen.
@@ -1038,16 +1104,32 @@ mod tests {
     fn blocked_wait_breadcrumb_tracks_nested_waits() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_buffers();
-        assert!(blocked_call().is_none());
-        blocked_wait_enter("dispatch_semaphore_wait");
-        let top = blocked_call().expect("outer wait recorded");
-        assert!(top.contains("<blocked> dispatch_semaphore_wait"));
-        blocked_wait_enter("pthread_cond_wait");
-        assert!(blocked_call().is_some_and(|c| c.contains("<blocked> pthread_cond_wait")));
+        assert!(blocked_calls().is_empty());
+        let (release, worker_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            blocked_wait_enter("pthread_cond_wait", 0, 0x7000_0002);
+            let _ = worker_rx.recv();
+            blocked_wait_leave();
+        });
+        while blocked_calls().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        blocked_wait_enter("dispatch_semaphore_wait", 0x155f_deb20, 1);
+        note_blocked_pump(1);
+        let top = blocked_calls().join("\n");
+        assert!(top.contains("<blocked> [tid 1] dispatch_semaphore_wait"));
+        assert!(top.contains("pc 0x155fdeb20"));
+        assert!(top.contains("1 queued block(s) drained"));
+        // A worker asleep elsewhere is reported too, after the main thread.
+        let all = blocked_calls();
+        assert_eq!(all.len(), 2);
+        assert!(all[0].contains("<blocked> [tid 1] dispatch_semaphore_wait"));
+        assert!(all[0].contains("1 queued block(s) drained"));
+        assert!(all[1].contains("<blocked> [tid 1879048194] pthread_cond_wait"));
         blocked_wait_leave();
-        assert!(blocked_call().is_some_and(|c| c.contains("<blocked> dispatch_semaphore_wait")));
-        blocked_wait_leave();
-        assert!(blocked_call().is_none());
+        let _ = release.send(());
+        worker.join().unwrap();
+        assert!(blocked_calls().is_empty());
     }
 
     #[test]
