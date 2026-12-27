@@ -23,6 +23,17 @@ and the next array access faulted. The entry point is now answered by HLE
   elements at +32), so the app's inlined `Array` code reads them natively.
 - **Unit tests** cover both String forms, splitting edge cases, the x20 self
   register, allocation failure fallbacks and symbol registration.
+- **`CustomStringConvertible.description` dispatch thunk**
+  (`_$ss23CustomStringConvertibleP11descriptionSSvgTj`): the next symbol
+  `ellekit.print` reaches, from `String(line)` on the `#line` Int. A `...Tj`
+  symbol is a witness-method function: `Self` metadata in x0, the witness
+  table in x1, indirect `self` in x20, and the 16-byte `String` result in
+  x0/x1. The thunk dispatches for real when the witness table and its
+  implementation live in a loaded guest image; for stdlib conformances the
+  table is a missing-data-symbol trampoline and the implementation is in
+  libswiftCore, so the HLE synthesizes the description for the stdlib
+  primitives (fixed-width integers, `Bool`, `Float`, `Double`, `String`) and
+  returns a valid empty string for anything else, logging once.
 
 ## Round 62 — compact-unwind frame fix and unwind diagnostics
 

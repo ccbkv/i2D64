@@ -86,6 +86,17 @@ clearly — nothing silently fakes success (unless the opt-in
   generic value, a `Substring`) logs a warning and answers with a valid empty
   array (or treats an unreadable separator as empty) instead of misreading the
   value.
+- Protocol witness dispatch thunks (`...Tj`) are implemented for
+  `CustomStringConvertible.description`: `Self` metadata in x0, the witness
+  table in x1, indirect `self` in x20, the `String` result in x0/x1. A
+  conformance whose witness table and implementation live in a loaded guest
+  image is dispatched for real. For the stdlib primitives
+  (`Int`/`UInt`, their `Int8`..`UInt64` widths, `Bool`, `Float`, `Double`,
+  `String`) the witness table is a missing-data trampoline and the
+  implementation is in libswiftCore, so the HLE produces the text itself
+  (floating point uses Rust's shortest-round-trip formatting, which is not
+  identical to Swift's for every value). Any other `Self` logs once and
+  returns an empty string.
 - Any other `$s...` symbol still stops the run as unimplemented.
 
 ## C++ runtime

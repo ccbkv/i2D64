@@ -1256,6 +1256,287 @@ pub fn s_swift_components_separated_by(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(swift_string_array(&words).unwrap_or(0));
 }
 
+// ---------------------------------------------------------------------------
+// Protocol witness dispatch thunks.
+//
+// `...Tj` symbols are the resilient dispatch thunks a client calls instead of
+// indexing a witness table itself. Their ABI is the requirement's
+// `@convention(witness_method: P)` type: the indirect `self` arrives in x20
+// (`swiftself`), and the trailing witness signature puts the Self metadata in
+// x0 and the Self witness table in x1. The thunk loads the requirement's
+// witness function from the table and tail-calls it.
+//
+// A real guest conformance (table and implementation both in a loaded image)
+// can be dispatched. Stdlib conformances are not present in an HLE session -
+// their witness table is a missing-data-symbol trampoline and their
+// implementation is in libswiftCore, which is routed to HLE - so for the
+// stdlib primitives whose `description` is unambiguous, the HLE produces the
+// text itself.
+// ---------------------------------------------------------------------------
+
+/// Requirement slot of `CustomStringConvertible.description` in a protocol
+/// witness table. Slot 0 is the conformance descriptor, requirements start
+/// at `WitnessTableFirstRequirementOffset` (1).
+const SWIFT_WITNESS_DESCRIPTION: GuestUSize = 1;
+
+/// Sentinel string for "no description available"; a valid empty Swift String.
+fn swift_empty_string_words() -> [u64; 2] {
+    swift_string_words(b"").unwrap_or([0, 0xe000_0000_0000_0000])
+}
+
+/// A stdlib primitive whose textual description this HLE can produce itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwiftPrimitive {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Bool,
+    Float,
+    Double,
+    String,
+}
+
+/// Recognize a stdlib primitive from the mangled type itself (`Si`, `SS`,
+/// `s5Int64V`, ...).
+fn swift_primitive_from_mangling(mangling: &str) -> Option<SwiftPrimitive> {
+    use SwiftPrimitive::*;
+    Some(match mangling {
+        "Si" => Int64,
+        "Su" => UInt64,
+        "Sb" => Bool,
+        "SS" => String,
+        "Sd" => Double,
+        "Sf" => Float,
+        "s4Int8V" => Int8,
+        "s5Int16V" => Int16,
+        "s5Int32V" => Int32,
+        "s5Int64V" => Int64,
+        "s5UInt8V" => UInt8,
+        "s6UInt16V" => UInt16,
+        "s6UInt32V" => UInt32,
+        "s6UInt64V" => UInt64,
+        _ => return None,
+    })
+}
+
+/// Recognize a stdlib primitive's type metadata global, e.g. `_$sSiN` (Int),
+/// `_$sSSN` (String), `_$ss5Int64VN` (Int64). The type mangling is followed
+/// by a metadata operator (`N` address point, `Mf` full metadata, `ML` lazy
+/// cache variable, ...); whichever one the client referenced, the name still
+/// identifies the type.
+fn swift_primitive_from_metadata_symbol(symbol: &str) -> Option<SwiftPrimitive> {
+    let mangled = symbol.strip_prefix('_').unwrap_or(symbol);
+    let mangled = mangled.strip_prefix("$s")?;
+    let type_mangling = ["Mf", "MN", "ML", "Ma", "Mr", "Mi", "MI", "Mm", "N"]
+        .iter()
+        .find_map(|suffix| mangled.strip_suffix(suffix))
+        .unwrap_or(mangled);
+    swift_primitive_from_mangling(type_mangling)
+}
+
+/// Name behind an HLE trampoline address, with the `\0missing:` prefix
+/// removed (the Mach-O leading underscore is left for the parser).
+fn swift_trampoline_symbol(env: &Environment, addr: GuestUSize) -> Option<String> {
+    let index = env.host_stub_index(addr)?;
+    let name = env.dyld.name_of(index)?;
+    let name = name.trim_start_matches('\0');
+    let name = name.strip_prefix("missing:").unwrap_or(name);
+    Some(name.to_string())
+}
+
+/// Name recorded for an HLE-synthesized metadata block
+/// (`swift_getTypeByMangledName*` keys its block by the mangled name).
+fn swift_synthetic_symbol(addr: GuestUSize) -> Option<Vec<u8>> {
+    let table = symbol_table().lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .iter()
+        .find(|(_, &value)| value == addr)
+        .map(|(name, _)| name.clone())
+}
+
+/// Which stdlib primitive the `Self` metadata describes, if it is one.
+fn swift_primitive_for_metadata(env: &Environment, metadata: GuestUSize) -> Option<SwiftPrimitive> {
+    if let Some(symbol) = swift_trampoline_symbol(env, metadata) {
+        return swift_primitive_from_metadata_symbol(&symbol);
+    }
+    let key = swift_synthetic_symbol(metadata)?;
+    let text = std::str::from_utf8(&key).ok()?;
+    let text = text.strip_prefix("$s").unwrap_or(text);
+    swift_primitive_from_mangling(text).or_else(|| {
+        text.strip_suffix('N')
+            .and_then(swift_primitive_from_mangling)
+    })
+}
+
+/// Read `N` little-endian bytes at an untagged guest address.
+fn swift_read_le<const N: usize>(addr: GuestUSize) -> Option<[u8; N]> {
+    swift_read_bytes(addr, N)?.try_into().ok()
+}
+
+/// `Swift.Double`/`Swift.Float` description text: the shortest round-trip
+/// decimal, with `.0` on integral finite values and Swift's spelling of the
+/// non-finite values.
+fn swift_float_text(is_nan: bool, is_negative: bool, is_infinite: bool, text: String) -> String {
+    if is_nan {
+        return "nan".to_string();
+    }
+    if is_infinite {
+        return if is_negative {
+            "-inf".to_string()
+        } else {
+            "inf".to_string()
+        };
+    }
+    if text.chars().any(|c| c == '.' || c == 'e' || c == 'E') {
+        text
+    } else {
+        format!("{text}.0")
+    }
+}
+
+/// A `CustomStringConvertible.description` result for a stdlib primitive,
+/// computed by the HLE instead of the (unavailable) libswiftCore witness.
+fn swift_synthetic_description(
+    env: &Environment,
+    metadata: GuestUSize,
+    self_ptr: GuestUSize,
+) -> Option<[u64; 2]> {
+    let primitive = swift_primitive_for_metadata(env, metadata)?;
+    if self_ptr == 0 {
+        return None;
+    }
+    match primitive {
+        // A String's description is the string itself: hand back its words
+        // rather than round-tripping through UTF-8.
+        SwiftPrimitive::String => Some([swift_read_u64(self_ptr)?, swift_read_u64(self_ptr + 8)?]),
+        SwiftPrimitive::Bool => {
+            let value = swift_read_le::<1>(self_ptr)?[0];
+            swift_string_words(if value != 0 { b"true" } else { b"false" })
+        }
+        SwiftPrimitive::Int8 => swift_string_words(
+            i8::from_le_bytes(swift_read_le::<1>(self_ptr)?)
+                .to_string()
+                .as_bytes(),
+        ),
+        SwiftPrimitive::Int16 => swift_string_words(
+            i16::from_le_bytes(swift_read_le::<2>(self_ptr)?)
+                .to_string()
+                .as_bytes(),
+        ),
+        SwiftPrimitive::Int32 => swift_string_words(
+            i32::from_le_bytes(swift_read_le::<4>(self_ptr)?)
+                .to_string()
+                .as_bytes(),
+        ),
+        SwiftPrimitive::Int64 => swift_string_words(
+            i64::from_le_bytes(swift_read_le::<8>(self_ptr)?)
+                .to_string()
+                .as_bytes(),
+        ),
+        SwiftPrimitive::UInt8 => swift_string_words(
+            u8::from_le_bytes(swift_read_le::<1>(self_ptr)?)
+                .to_string()
+                .as_bytes(),
+        ),
+        SwiftPrimitive::UInt16 => swift_string_words(
+            u16::from_le_bytes(swift_read_le::<2>(self_ptr)?)
+                .to_string()
+                .as_bytes(),
+        ),
+        SwiftPrimitive::UInt32 => swift_string_words(
+            u32::from_le_bytes(swift_read_le::<4>(self_ptr)?)
+                .to_string()
+                .as_bytes(),
+        ),
+        SwiftPrimitive::UInt64 => swift_string_words(
+            u64::from_le_bytes(swift_read_le::<8>(self_ptr)?)
+                .to_string()
+                .as_bytes(),
+        ),
+        SwiftPrimitive::Double => {
+            let value = f64::from_le_bytes(swift_read_le::<8>(self_ptr)?);
+            let text = swift_float_text(
+                value.is_nan(),
+                value.is_sign_negative(),
+                value.is_infinite(),
+                format!("{value}"),
+            );
+            swift_string_words(text.as_bytes())
+        }
+        SwiftPrimitive::Float => {
+            let value = f32::from_le_bytes(swift_read_le::<4>(self_ptr)?);
+            let text = swift_float_text(
+                value.is_nan(),
+                value.is_sign_negative(),
+                value.is_infinite(),
+                format!("{value}"),
+            );
+            swift_string_words(text.as_bytes())
+        }
+    }
+}
+
+/// The witness function for `description` if the table is real guest data
+/// (its own conformance module emitted it). HLE dummy tables and missing
+/// `...WP` data-symbol trampolines are not dispatchable and return None.
+fn swift_description_witness(env: &Environment, witness_table: GuestUSize) -> Option<GuestUSize> {
+    if witness_table < 0x1000 || env.host_stub_index(witness_table).is_some() {
+        return None;
+    }
+    if env.memory.region_containing(witness_table).is_none() {
+        return None;
+    }
+    // SAFETY: the table lives in mapped guest memory (checked above); the
+    // slot is a pointer-sized word.
+    let fn_ptr = unsafe { crate::guest_read_u64(witness_table + SWIFT_WITNESS_DESCRIPTION * 8) };
+    if fn_ptr < 0x10000 || env.host_stub_index(fn_ptr).is_some() {
+        return None;
+    }
+    let executable = env
+        .memory
+        .region_containing(fn_ptr)
+        .is_some_and(|region| region.prot & i2d64_core::memory::PROT_EXEC != 0);
+    executable.then_some(fn_ptr)
+}
+
+/// `Swift.CustomStringConvertible.description.getter` resilient method
+/// dispatch thunk (`Tj`).
+pub fn s_swift_custom_string_convertible_description(env: &mut Environment, regs: &mut Regs) {
+    let metadata = regs.arg_int(0);
+    let witness_table = regs.arg_int(1);
+    let self_ptr = regs.x[20];
+
+    // A guest-defined conformance has a real witness function; dispatch to
+    // it with the same witness-method convention this thunk received.
+    if let Some(witness) = swift_description_witness(env, witness_table) {
+        let mut call = Regs::new();
+        call.x[0] = metadata;
+        call.x[1] = witness_table;
+        call.x[20] = self_ptr;
+        let stack_top = env.threads.current_stack_top();
+        if i2d64_core::abi::call_guest_function(env, witness, &mut call, &[], stack_top).is_ok() {
+            regs.x[0] = call.x[0];
+            regs.x[1] = call.x[1];
+            return;
+        }
+    }
+
+    let words = swift_synthetic_description(env, metadata, self_ptr).unwrap_or_else(|| {
+        i2d64_log::log_once!(
+            "[swift] CustomStringConvertible.description: no implementation for metadata {metadata:#x} / witness table {witness_table:#x}; returning an empty string"
+        );
+        swift_empty_string_words()
+    });
+    // `String` is two words and is returned in x0/x1 (direct result).
+    regs.x[0] = words[0];
+    regs.x[1] = words[1];
+}
+
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     // `(extension in Swift): Swift.Hasher.init()`.
     table.push(("$ss6HasherVABycfc", s_hasher_init));
@@ -1270,6 +1551,12 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push((
         "$sSy10FoundationE10components11separatedBySaySSGqd___tSyRd__lF",
         s_swift_components_separated_by,
+    ));
+    // `(extension in Swift): Swift.CustomStringConvertible.description.getter`
+    // resilient method dispatch thunk.
+    table.push((
+        "$ss23CustomStringConvertibleP11descriptionSSvgTj",
+        s_swift_custom_string_convertible_description,
     ));
 
     // ---- libswiftCore runtime (Swift ABI names) ----
@@ -1847,6 +2134,133 @@ mod tests {
         assert!(
             env.dyld
                 .lookup("_$sSy10FoundationE10components11separatedBySaySSGqd___tSyRd__lF")
+                .is_some(),
+            "the Bilibili crash symbol must resolve to HLE, not the auto-stub"
+        );
+    }
+
+    // ---- CustomStringConvertible.description dispatch thunk ----------------
+
+    fn string_from_words(env: &mut Environment, words: [u64; 2]) -> String {
+        let cell = guest_malloc(16).to_bits();
+        unsafe {
+            crate::guest_write_u64(cell, words[0]);
+            crate::guest_write_u64(cell + 8, words[1]);
+        }
+        let bytes = read_swift_string(env, cell).expect("result is a Swift String");
+        String::from_utf8(bytes).expect("UTF-8")
+    }
+
+    fn description_call(
+        env: &mut Environment,
+        metadata: GuestUSize,
+        witness_table: GuestUSize,
+        self_ptr: GuestUSize,
+    ) -> String {
+        let mut regs = Regs::new();
+        regs.x[0] = metadata;
+        regs.x[1] = witness_table;
+        regs.x[20] = self_ptr;
+        s_swift_custom_string_convertible_description(env, &mut regs);
+        string_from_words(env, [regs.x[0], regs.x[1]])
+    }
+
+    #[test]
+    fn primitive_type_metadata_symbols_are_recognized() {
+        assert_eq!(
+            swift_primitive_from_metadata_symbol("_$sSiN"),
+            Some(SwiftPrimitive::Int64)
+        );
+        assert_eq!(
+            swift_primitive_from_metadata_symbol("_$sSdN"),
+            Some(SwiftPrimitive::Double)
+        );
+        assert_eq!(
+            swift_primitive_from_metadata_symbol("_$sSSN"),
+            Some(SwiftPrimitive::String)
+        );
+        assert_eq!(
+            swift_primitive_from_metadata_symbol("_$ss5Int64VN"),
+            Some(SwiftPrimitive::Int64)
+        );
+        assert_eq!(
+            swift_primitive_from_metadata_symbol("_$sSqN"),
+            None,
+            "Optional is not a primitive this HLE describes"
+        );
+    }
+
+    #[test]
+    fn description_of_stdlib_primitives_is_synthesized() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+
+        let value = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write_u64(value, 21) };
+        assert_eq!(description_call(&mut env, dummy_for(b"Si"), 0, value), "21");
+        unsafe { crate::guest_write_u64(value, (-7i64) as u64) };
+        assert_eq!(description_call(&mut env, dummy_for(b"Si"), 0, value), "-7");
+
+        unsafe { crate::guest_write_u64(value, 1) };
+        assert_eq!(
+            description_call(&mut env, dummy_for(b"Sb"), 0, value),
+            "true"
+        );
+        unsafe { crate::guest_write_u64(value, 0) };
+        assert_eq!(
+            description_call(&mut env, dummy_for(b"Sb"), 0, value),
+            "false"
+        );
+
+        unsafe { crate::guest_write_u64(value, 1.5f64.to_bits()) };
+        assert_eq!(
+            description_call(&mut env, dummy_for(b"Sd"), 0, value),
+            "1.5"
+        );
+        unsafe { crate::guest_write_u64(value, 2.0f64.to_bits()) };
+        assert_eq!(
+            description_call(&mut env, dummy_for(b"Sd"), 0, value),
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn description_of_a_string_is_the_string_itself() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let value = swift_string_value("hello");
+        assert_eq!(
+            description_call(&mut env, dummy_for(b"SS"), 0, value),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn description_without_a_known_witness_returns_an_empty_string() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let self_value = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write_u64(self_value, 5) };
+        // Neither metadata nor witness table is for a primitive, and the
+        // dummy witness block is not real guest data, so no dispatch happens.
+        assert_eq!(
+            description_call(
+                &mut env,
+                dummy_for(b"gen:unknown"),
+                dummy_for(b"w:unknown"),
+                self_value
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn the_description_dispatch_thunk_is_registered() {
+        let mut env = Environment::new(Settings::default());
+        crate::register_all(&mut env);
+        assert!(
+            env.dyld
+                .lookup("_$ss23CustomStringConvertibleP11descriptionSSvgTj")
                 .is_some(),
             "the Bilibili crash symbol must resolve to HLE, not the auto-stub"
         );
