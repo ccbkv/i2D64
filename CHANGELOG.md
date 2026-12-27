@@ -34,6 +34,12 @@ and the next array access faulted. The entry point is now answered by HLE
   libswiftCore, so the HLE synthesizes the description for the stdlib
   primitives (fixed-width integers, `Bool`, `Float`, `Double`, `String`) and
   returns a valid empty string for anything else, logging once.
+- **`String.append(_ other: String)`** (`_$sSS6appendyySSF`): the next step,
+  the interpolation that builds `":\(String(line))"` in `ellekit.print`. The
+  mutating `self` is a pointer in x20 and the concrete 16-byte argument is
+  passed in x0/x1 (the crash registers hold the `"21"` words the previous
+  dispatch thunk returned). The HLE decodes both values, concatenates them
+  and writes a fresh small or immortal String value back into `self`.
 
 ## Round 62 — compact-unwind frame fix and unwind diagnostics
 

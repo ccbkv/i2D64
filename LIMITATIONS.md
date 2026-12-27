@@ -97,6 +97,13 @@ clearly — nothing silently fakes success (unless the opt-in
   (floating point uses Rust's shortest-round-trip formatting, which is not
   identical to Swift's for every value). Any other `Self` logs once and
   returns an empty string.
+- `String.append(_ other: String)` (`$sSS6appendyySSF`, the string
+  interpolation step in `ellekit.print`) is implemented: `self` is the
+  mutating method's pointer in x20 and the 16-byte argument is passed in
+  x0/x1. Appending decodes both Strings, concatenates and writes a fresh
+  small or immortal String value back into `self`; the replaced storage is
+  leaked, like every other Swift allocation here. Other String mutators and
+  generic `append(contentsOf:)` are not implemented.
 - Any other `$s...` symbol still stops the run as unimplemented.
 
 ## C++ runtime

@@ -1075,6 +1075,15 @@ pub(crate) fn read_swift_string(env: &mut Environment, value: GuestUSize) -> Opt
     }
     let count_and_flags = swift_read_u64(value)?;
     let object = swift_read_u64(value + 8)?;
+    swift_string_contents(env, count_and_flags, object)
+}
+
+/// Decode the UTF-8 code units of a `String` value from its two words.
+fn swift_string_contents(
+    env: &mut Environment,
+    count_and_flags: u64,
+    object: u64,
+) -> Option<Vec<u8>> {
     if object & SWIFT_OBJECT_IS_SMALL != 0 {
         let count = ((object >> 56) & 0x0f) as usize;
         let mut inline = [0u8; 16];
@@ -1088,7 +1097,7 @@ pub(crate) fn read_swift_string(env: &mut Environment, value: GuestUSize) -> Opt
     }
     if object & SWIFT_OBJECT_IS_FOREIGN != 0 {
         i2d64_log::log_warn!(
-            "[swift] String value at {value:#x} uses foreign UTF-16 storage; not modelled"
+            "[swift] String value ({count_and_flags:#x}/{object:#x}) uses foreign UTF-16 storage; not modelled"
         );
         return None;
     }
@@ -1098,7 +1107,7 @@ pub(crate) fn read_swift_string(env: &mut Environment, value: GuestUSize) -> Opt
     }
     if count_and_flags & SWIFT_FLAGS_IS_TAIL_ALLOCATED == 0 {
         i2d64_log::log_warn!(
-            "[swift] String value at {value:#x} uses shared storage; not modelled"
+            "[swift] String value ({count_and_flags:#x}/{object:#x}) uses shared storage; not modelled"
         );
         return None;
     }
@@ -1254,6 +1263,54 @@ pub fn s_swift_components_separated_by(env: &mut Environment, regs: &mut Regs) {
         }
     }
     regs.set_ret_int(swift_string_array(&words).unwrap_or(0));
+}
+
+/// `Swift.String.append(_ other: Swift.String)` (mutating method).
+///
+/// A mutating value-type method's `self` is indirect, so it arrives in x20
+/// (`swiftself`) as a pointer to the 16-byte String value; the concrete
+/// 16-byte `other` is passed directly in x0/x1. The call site in
+/// `ellekit.print` is the string interpolation that builds
+/// `":\(String(line))"`. Appending writes a fresh String value back into
+/// `self` (a new allocation when it outgrows the small-string limit), which
+/// is the copy-on-write result the caller would get from the stdlib.
+pub fn s_swift_string_append(env: &mut Environment, regs: &mut Regs) {
+    let self_ptr = regs.x[20];
+    if self_ptr == 0 {
+        i2d64_log::log_warn!(
+            "[swift] String.append called with no self pointer; leaving the value unchanged"
+        );
+        regs.set_ret_int(0);
+        return;
+    }
+    let Some(mut current) = read_swift_string(env, self_ptr) else {
+        i2d64_log::log_warn!(
+            "[swift] String.append: self at {self_ptr:#x} is not a readable String; leaving it unchanged"
+        );
+        regs.set_ret_int(0);
+        return;
+    };
+    let other_high = regs.arg_int(1);
+    let other_low = regs.arg_int(0);
+    let Some(other) = swift_string_contents(env, other_low, other_high) else {
+        i2d64_log::log_warn!(
+            "[swift] String.append: argument ({other_low:#x}/{other_high:#x}) is not a readable String; leaving self unchanged"
+        );
+        regs.set_ret_int(0);
+        return;
+    };
+    current.extend_from_slice(&other);
+    match swift_string_words(&current) {
+        Some(words) => unsafe {
+            crate::guest_write_u64(self_ptr, words[0]);
+            crate::guest_write_u64(self_ptr + 8, words[1]);
+        },
+        None => i2d64_log::log_warn!(
+            "[swift] String.append: could not allocate the {} byte result; leaving self unchanged",
+            current.len()
+        ),
+    }
+    regs.set_ret_int(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1552,6 +1609,8 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
         "$sSy10FoundationE10components11separatedBySaySSGqd___tSyRd__lF",
         s_swift_components_separated_by,
     ));
+    // `(extension in Swift): Swift.String.append(Swift.String) -> ()`.
+    table.push(("$sSS6appendyySSF", s_swift_string_append));
     // `(extension in Swift): Swift.CustomStringConvertible.description.getter`
     // resilient method dispatch thunk.
     table.push((
@@ -2135,6 +2194,66 @@ mod tests {
             env.dyld
                 .lookup("_$sSy10FoundationE10components11separatedBySaySSGqd___tSyRd__lF")
                 .is_some(),
+            "the Bilibili crash symbol must resolve to HLE, not the auto-stub"
+        );
+    }
+
+    // ---- Swift.String.append(_ other: Swift.String) -----------------------
+
+    fn append_call(env: &mut Environment, self_value: GuestUSize, other: &str) {
+        let words = swift_string_words(other.as_bytes()).expect("encode append argument");
+        let mut regs = Regs::new();
+        regs.x[0] = words[0];
+        regs.x[1] = words[1];
+        regs.x[20] = self_value;
+        s_swift_string_append(env, &mut regs);
+    }
+
+    fn as_text(env: &mut Environment, value: GuestUSize) -> String {
+        String::from_utf8(read_swift_string(env, value).expect("readable String")).expect("UTF-8")
+    }
+
+    #[test]
+    fn string_append_concatenates_into_the_self_register() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        // The interpolation in ellekit.print: ":" then the String("21").
+        let line = swift_string_value(":");
+        append_call(&mut env, line, "21");
+        assert_eq!(as_text(&mut env, line), ":21");
+        // Growing past the 15-byte small-string capacity switches the value
+        // to the immortal tail-allocated form.
+        append_call(&mut env, line, "/BiliBiliMD/Log.swift");
+        assert_eq!(as_text(&mut env, line), ":21/BiliBiliMD/Log.swift");
+        // A large `other` (itself an immortal String) decodes from its two
+        // register words.
+        let large_other = "0123456789abcdefghij";
+        let tail = swift_string_value("x");
+        append_call(&mut env, tail, large_other);
+        assert_eq!(as_text(&mut env, tail), format!("x{large_other}"));
+        // An empty append leaves the value unchanged.
+        append_call(&mut env, tail, "");
+        assert_eq!(as_text(&mut env, tail), format!("x{large_other}"));
+    }
+
+    #[test]
+    fn string_append_without_a_self_pointer_is_a_no_op() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let mut regs = Regs::new();
+        regs.x[0] = 0x3132;
+        regs.x[1] = 0xe200_0000_0000_0000;
+        regs.x[20] = 0;
+        s_swift_string_append(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn the_string_append_symbol_is_registered() {
+        let mut env = Environment::new(Settings::default());
+        crate::register_all(&mut env);
+        assert!(
+            env.dyld.lookup("_$sSS6appendyySSF").is_some(),
             "the Bilibili crash symbol must resolve to HLE, not the auto-stub"
         );
     }
