@@ -40,6 +40,15 @@ and the next array access faulted. The entry point is now answered by HLE
   passed in x0/x1 (the crash registers hold the `"21"` words the previous
   dispatch thunk returned). The HLE decodes both values, concatenates them
   and writes a fresh small or immortal String value back into `self`.
+- **`String.Encoding` metadata accessor** (`_$sSS10FoundationE8EncodingVMa`,
+  now reached from `ellekit.tprint` via `.utf8`): the accessor is a metadata
+  function - `MetadataRequest` in x0, `MetadataResponse { metadata, state }`
+  in x0/x1 with state 0 (`Complete`). HLE now builds (and caches) the
+  metadata for the resilient 8-byte `rawValue: UInt` POD struct, including a
+  value witness table whose eight witness functions are guest-callable
+  trampolines back into the emulator (`i2d64_swift_vwt_*`) and whose
+  size/stride/flags live at the ABI-frozen offsets. This lets the guest size
+  the value, copy it, and pass it indirectly.
 
 ## Round 62 — compact-unwind frame fix and unwind diagnostics
 

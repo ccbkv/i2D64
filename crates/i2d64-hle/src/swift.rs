@@ -1594,6 +1594,224 @@ pub fn s_swift_custom_string_convertible_description(env: &mut Environment, regs
     regs.x[1] = words[1];
 }
 
+// ---------------------------------------------------------------------------
+// Type metadata accessors for Foundation's resilient structs.
+//
+// A struct compiled in another module with library evolution has a layout
+// the client does not know. Clients call the `...Ma` metadata accessor, which
+// takes a `MetadataRequest` in x0 and returns `MetadataResponse`
+// `{ metadata, state }` in x0/x1 (state 0 = `MetadataState.Complete`).
+// Foundation's Swift overlay is routed to HLE, so the accessors are answered
+// here with metadata carrying the frozen Swift ABI layout:
+//
+//   word -1: value witness table pointer
+//   word  0: metadata kind (1 = struct)
+//   word  1: nominal type descriptor (identity is stable; no descriptor yet)
+//   word  2: field offset vector (word 0 = offset of the first field)
+//
+// and a value witness table for a POD value: eight witness functions
+// (initializeBufferWithCopyOfBuffer, destroy, initializeWithCopy,
+// assignWithCopy, initializeWithTake, assignWithTake, getEnumTagSinglePayload,
+// storeEnumTagSinglePayload), then at 0x40 size, stride, flags (alignment mask
+// in the low 16 bits) and extraInhabitantCount. The witnesses point at HLE
+// trampolines, so a guest that copies or destroys such a value calls back
+// into the emulator.
+// ---------------------------------------------------------------------------
+
+/// Size of the eight required witness functions plus the four layout words.
+const SWIFT_VWT_LEN: GuestUSize = 0x58;
+/// Offset of `size` in a value witness table.
+const SWIFT_VWT_SIZE_OFFSET: GuestUSize = 0x40;
+/// `MetadataKind` for a Swift struct.
+const SWIFT_METADATA_KIND_STRUCT: u64 = 1;
+
+// HLE entry points used as value-witness function pointers. They are
+// registered so `host_stub_for_symbol` can hand out guest-callable
+// trampolines for them.
+const SWIFT_VWT_INIT_BUFFER: &str = "i2d64_swift_vwt_init_buffer";
+const SWIFT_VWT_DESTROY: &str = "i2d64_swift_vwt_destroy";
+const SWIFT_VWT_INIT_COPY: &str = "i2d64_swift_vwt_init_copy";
+const SWIFT_VWT_ASSIGN_COPY: &str = "i2d64_swift_vwt_assign_copy";
+const SWIFT_VWT_INIT_TAKE: &str = "i2d64_swift_vwt_init_take";
+const SWIFT_VWT_ASSIGN_TAKE: &str = "i2d64_swift_vwt_assign_take";
+const SWIFT_VWT_GET_ENUM_TAG: &str = "i2d64_swift_vwt_get_enum_tag";
+const SWIFT_VWT_STORE_ENUM_TAG: &str = "i2d64_swift_vwt_store_enum_tag";
+
+/// Stable metadata per synthesized type name.
+fn struct_metadata_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<&'static str, GuestUSize>> {
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<&'static str, GuestUSize>>,
+    > = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// `size` of a value of `metadata`, taken from the value witness table at
+/// `metadata[-1]`.
+fn swift_metadata_size(metadata: GuestUSize) -> Option<GuestUSize> {
+    if metadata < 8 {
+        return None;
+    }
+    let vwt = swift_read_u64(metadata - 8)?;
+    if vwt == 0 {
+        return None;
+    }
+    swift_read_u64(vwt + SWIFT_VWT_SIZE_OFFSET)
+}
+
+/// POD value-witness copy shared by the copy/assign witnesses. The value
+/// witness protocol hands us two initialized/writable objects of the
+/// metadata's size.
+fn swift_vwt_copy_impl(dst: GuestUSize, src: GuestUSize, metadata: GuestUSize) {
+    let Some(size) = swift_metadata_size(metadata) else {
+        return;
+    };
+    if size == 0 || size > SWIFT_STRING_MAX_BYTES as u64 {
+        return;
+    }
+    let dst = swift_untagged(dst);
+    let src = swift_untagged(src);
+    if dst < SWIFT_STRING_MIN_ADDRESS || src < SWIFT_STRING_MIN_ADDRESS {
+        return;
+    }
+    // SAFETY: both addresses name objects of at least `size` bytes, as the
+    // value witness protocol requires.
+    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, size as usize) };
+}
+
+fn swift_vwt_copy_witness(regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    swift_vwt_copy_impl(dst, regs.arg_int(1), regs.arg_int(2));
+    regs.set_ret_int(dst);
+}
+
+pub fn s_swift_vwt_init_buffer(_env: &mut Environment, regs: &mut Regs) {
+    swift_vwt_copy_witness(regs);
+}
+
+/// `destroy` is a no-op: the synthesized types are POD.
+pub fn s_swift_vwt_destroy(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_swift_vwt_init_copy(_env: &mut Environment, regs: &mut Regs) {
+    swift_vwt_copy_witness(regs);
+}
+
+pub fn s_swift_vwt_assign_copy(_env: &mut Environment, regs: &mut Regs) {
+    swift_vwt_copy_witness(regs);
+}
+
+pub fn s_swift_vwt_init_take(_env: &mut Environment, regs: &mut Regs) {
+    swift_vwt_copy_witness(regs);
+}
+
+pub fn s_swift_vwt_assign_take(_env: &mut Environment, regs: &mut Regs) {
+    swift_vwt_copy_witness(regs);
+}
+
+/// The synthesized types have no extra inhabitants, so the single-payload
+/// enum witnesses never see a tagged value.
+pub fn s_swift_vwt_get_enum_tag(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_swift_vwt_store_enum_tag(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+/// Build (once per `key`) a complete Swift struct metadata record for a POD
+/// value of `size` bytes with alignment `align`, including a value witness
+/// table whose witnesses are HLE trampolines. Returns the metadata address
+/// point.
+fn synthetic_struct_metadata(
+    env: &mut Environment,
+    key: &'static str,
+    size: GuestUSize,
+    align: GuestUSize,
+) -> Option<GuestUSize> {
+    {
+        let cache = struct_metadata_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&metadata) = cache.get(key) {
+            return Some(metadata);
+        }
+    }
+    let witnesses = [
+        env.host_stub_for_symbol(SWIFT_VWT_INIT_BUFFER)?,
+        env.host_stub_for_symbol(SWIFT_VWT_DESTROY)?,
+        env.host_stub_for_symbol(SWIFT_VWT_INIT_COPY)?,
+        env.host_stub_for_symbol(SWIFT_VWT_ASSIGN_COPY)?,
+        env.host_stub_for_symbol(SWIFT_VWT_INIT_TAKE)?,
+        env.host_stub_for_symbol(SWIFT_VWT_ASSIGN_TAKE)?,
+        env.host_stub_for_symbol(SWIFT_VWT_GET_ENUM_TAG)?,
+        env.host_stub_for_symbol(SWIFT_VWT_STORE_ENUM_TAG)?,
+    ];
+    let vwt = i2d64_core::memory::guest_malloc(SWIFT_VWT_LEN).to_bits();
+    if vwt == 0 {
+        return None;
+    }
+    let record = i2d64_core::memory::guest_malloc(32).to_bits();
+    if record == 0 {
+        return None;
+    }
+    let align = align.max(1);
+    let stride = i2d64_core::mem::align_up(size.max(1), align);
+    // Alignment mask in the low 16 bits; POD, inline and bitwise-takable stay
+    // clear (those flag bits have inverted polarity).
+    let flags = ((align - 1) & 0xffff) as u32;
+    let vwt_base = swift_untagged(vwt);
+    let record_base = swift_untagged(record);
+    for (index, witness) in witnesses.iter().enumerate() {
+        // SAFETY: fresh allocation of `SWIFT_VWT_LEN` bytes.
+        unsafe { crate::guest_write_u64(vwt_base + index as GuestUSize * 8, *witness) };
+    }
+    // SAFETY: the remaining words sit inside the two fresh allocations.
+    unsafe {
+        crate::guest_write_u64(vwt_base + SWIFT_VWT_SIZE_OFFSET, size);
+        crate::guest_write_u64(vwt_base + SWIFT_VWT_SIZE_OFFSET + 8, stride);
+        crate::guest_write_u32(vwt_base + SWIFT_VWT_SIZE_OFFSET + 16, flags);
+        crate::guest_write_u32(vwt_base + SWIFT_VWT_SIZE_OFFSET + 20, 0);
+        crate::guest_write_u64(record_base, vwt);
+        crate::guest_write_u64(record_base + 8, SWIFT_METADATA_KIND_STRUCT);
+        crate::guest_write_u64(record_base + 16, 0);
+        crate::guest_write_u64(record_base + 24, 0);
+    }
+    let metadata = record + 8;
+    struct_metadata_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, metadata);
+    Some(metadata)
+}
+
+/// `(extension in Foundation): Swift.String.(Encoding).type metadata accessor`.
+///
+/// `String.Encoding` is a resilient struct with one `rawValue: UInt` field
+/// declared in Foundation's Swift overlay, so its layout is 8 bytes, 8-byte
+/// aligned, POD. The guest accesses `.utf8` through this accessor (it needs
+/// the metadata to pass the Resilient value by reference) and may copy the
+/// value through the metadata's value witnesses.
+pub fn s_swift_string_encoding_metadata(env: &mut Environment, regs: &mut Regs) {
+    // x0 is the MetadataRequest (0 = blocking complete). The synthesized
+    // metadata is always complete, so the response state in x1 is 0.
+    match synthetic_struct_metadata(env, "String.Encoding", 8, 8) {
+        Some(metadata) => {
+            regs.x[0] = metadata;
+            regs.x[1] = 0;
+        }
+        None => {
+            i2d64_log::log_once!(
+                "[swift] String.Encoding metadata accessor: could not build metadata (no host trampolines?); returning incomplete metadata"
+            );
+            regs.x[0] = 0;
+            // MetadataState::Abstract (0xff): nothing may assume a layout.
+            regs.x[1] = 0xff;
+        }
+    }
+}
+
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     // `(extension in Swift): Swift.Hasher.init()`.
     table.push(("$ss6HasherVABycfc", s_hasher_init));
@@ -1617,6 +1835,22 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
         "$ss23CustomStringConvertibleP11descriptionSSvgTj",
         s_swift_custom_string_convertible_description,
     ));
+    // `(extension in Foundation): Swift.String.(Encoding).type metadata accessor`.
+    table.push((
+        "$sSS10FoundationE8EncodingVMa",
+        s_swift_string_encoding_metadata,
+    ));
+    // Value-witness trampolines for HLE-built struct metadata (see
+    // `synthetic_struct_metadata`); the guest reaches these through the
+    // metadata's value witness table, never by symbol name.
+    table.push((SWIFT_VWT_INIT_BUFFER, s_swift_vwt_init_buffer));
+    table.push((SWIFT_VWT_DESTROY, s_swift_vwt_destroy));
+    table.push((SWIFT_VWT_INIT_COPY, s_swift_vwt_init_copy));
+    table.push((SWIFT_VWT_ASSIGN_COPY, s_swift_vwt_assign_copy));
+    table.push((SWIFT_VWT_INIT_TAKE, s_swift_vwt_init_take));
+    table.push((SWIFT_VWT_ASSIGN_TAKE, s_swift_vwt_assign_take));
+    table.push((SWIFT_VWT_GET_ENUM_TAG, s_swift_vwt_get_enum_tag));
+    table.push((SWIFT_VWT_STORE_ENUM_TAG, s_swift_vwt_store_enum_tag));
 
     // ---- libswiftCore runtime (Swift ABI names) ----
     table.push(("swift_allocObject", s_swift_alloc_object));
@@ -2383,5 +2617,93 @@ mod tests {
                 .is_some(),
             "the Bilibili crash symbol must resolve to HLE, not the auto-stub"
         );
+    }
+
+    // ---- Foundation struct metadata accessors ------------------------------
+
+    #[test]
+    fn value_witness_copy_follows_the_metadata_layout() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let vwt = guest_malloc(SWIFT_VWT_LEN).to_bits();
+        unsafe { crate::guest_write_u64(vwt + SWIFT_VWT_SIZE_OFFSET, 8) };
+        let record = guest_malloc(32).to_bits();
+        unsafe {
+            crate::guest_write_u64(record, vwt);
+            crate::guest_write_u64(record + 8, SWIFT_METADATA_KIND_STRUCT);
+        }
+        let metadata = record + 8;
+        let src = guest_malloc(8).to_bits();
+        let dst = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write_u64(src, 0x1122_3344_5566_7788) };
+        swift_vwt_copy_impl(dst, src, metadata);
+        assert_eq!(unsafe { crate::guest_read_u64(dst) }, 0x1122_3344_5566_7788);
+        let mut regs = Regs::new();
+        regs.x[0] = dst;
+        regs.x[1] = src;
+        regs.x[2] = metadata;
+        s_swift_vwt_init_copy(&mut env, &mut regs);
+        assert_eq!(regs.x[0], dst, "the copy witness returns the destination");
+    }
+
+    #[test]
+    fn string_encoding_metadata_accessor_returns_complete_metadata() {
+        let mut env = Environment::new(Settings::default());
+        crate::register_all(&mut env);
+        env.set_hle_state(crate::State::new());
+        // The value witnesses are host trampolines; building them needs the
+        // trampoline pool, which only exists once guest memory is mapped.
+        // Skip where this test process cannot map a pool.
+        if env.ensure_host_pool(0x2000_0000).is_err() {
+            return;
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = 0; // MetadataRequest: blocking complete
+        s_swift_string_encoding_metadata(&mut env, &mut regs);
+        let metadata = regs.x[0];
+        assert_ne!(metadata, 0);
+        assert_eq!(regs.x[1], 0, "MetadataState::Complete");
+        assert_eq!(
+            unsafe { crate::guest_read_u64(metadata) },
+            SWIFT_METADATA_KIND_STRUCT
+        );
+        let vwt = unsafe { crate::guest_read_u64(metadata - 8) };
+        assert_ne!(vwt, 0);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(vwt + SWIFT_VWT_SIZE_OFFSET) },
+            8
+        );
+        assert_eq!(
+            unsafe { crate::guest_read_u64(vwt + SWIFT_VWT_SIZE_OFFSET + 8) },
+            8
+        );
+        assert_eq!(
+            unsafe { crate::guest_read_u32(vwt + SWIFT_VWT_SIZE_OFFSET + 16) },
+            7
+        );
+        // Identity is stable across calls.
+        let mut again = Regs::new();
+        s_swift_string_encoding_metadata(&mut env, &mut again);
+        assert_eq!(again.x[0], metadata);
+        // The initializeWithCopy witness slot is a callable HLE trampoline.
+        let init_copy = unsafe { crate::guest_read_u64(vwt + 0x10) };
+        let src = guest_malloc(8).to_bits();
+        let dst = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write_u64(src, 0x0102_0304_0506_0708) };
+        let mut call = Regs::new();
+        call.x[0] = dst;
+        call.x[1] = src;
+        call.x[2] = metadata;
+        if i2d64_core::abi::call_guest_function(&mut env, init_copy, &mut call, &[], 0).is_ok() {
+            assert_eq!(unsafe { crate::guest_read_u64(dst) }, 0x0102_0304_0506_0708);
+            assert_eq!(call.x[0], dst);
+        }
+    }
+
+    #[test]
+    fn the_string_encoding_metadata_accessor_is_registered() {
+        let mut env = Environment::new(Settings::default());
+        crate::register_all(&mut env);
+        assert!(env.dyld.lookup("_$sSS10FoundationE8EncodingVMa").is_some());
     }
 }

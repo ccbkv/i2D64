@@ -104,6 +104,14 @@ clearly — nothing silently fakes success (unless the opt-in
   small or immortal String value back into `self`; the replaced storage is
   leaked, like every other Swift allocation here. Other String mutators and
   generic `append(contentsOf:)` are not implemented.
+- Metadata accessors (`...Ma`) for Foundation's resilient structs are
+  answered for `String.Encoding` (`$sSS10FoundationE8EncodingVMa`): the
+  accessor returns complete metadata for the 8-byte `rawValue: UInt` POD
+  struct with an HLE-built value witness table (eight witnesses backed by
+  trampolines into `i2d64_swift_vwt_*` handlers, size/stride/flags at 0x40).
+  The nominal type descriptor word is left null. The `.utf8` value accessor
+  and the String/Data overlay functions that consume the value are separate
+  symbols and are not implemented here.
 - Any other `$s...` symbol still stops the run as unimplemented.
 
 ## C++ runtime
