@@ -2027,6 +2027,9 @@ fn build_malloc_zone(env: &mut Environment, name: GuestUSize) -> GuestUSize {
     // SAFETY: same allocation; `version` (unsigned) is 6 on current Darwin
     // allocators, which advertises the memalign/free_definite_size slots.
     unsafe {
+        // No introspection table: callers (OOMDetector) check this slot
+        // for NULL before walking the zone's heap.
+        crate::guest_write_u64(zone + MZ_INTROSPECT, 0);
         crate::guest_write_u64(zone + MZ_NAME, name);
         crate::guest_write(zone + MZ_VERSION, &6u32.to_le_bytes());
     }
@@ -6764,6 +6767,27 @@ fn s_pread(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
+fn s_pwrite(env: &mut Environment, regs: &mut Regs) {
+    let Some(fd) = guest_host_fd(env, regs.arg_i32(0)) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // SAFETY: the kernel validates the guest buffer and file offset.
+    let result = unsafe {
+        libc::pwrite(
+            fd,
+            regs.x[1] as *const _,
+            regs.x[2] as usize,
+            regs.arg_i64(3) as libc::off_t,
+        )
+    };
+    if result < 0 {
+        fail(env, regs, host_errno_darwin());
+    } else {
+        regs.set_ret_i64(result as i64);
+    }
+}
+
 fn s_read(env: &mut Environment, regs: &mut Regs) {
     let guest_fd = regs.arg_i32(0);
     let buf = regs.arg_int(1);
@@ -7041,6 +7065,113 @@ fn s_fstatat(env: &mut Environment, regs: &mut Regs) {
     let guest_path = guest_path_for_dirfd(env, dirfd, &path);
     // AT_SYMLINK_NOFOLLOW = 0x200 on Darwin.
     stat_path(env, regs, &guest_path, flags & 0x200 == 0, buf);
+}
+
+// ---------------------------------------------------------------------------
+// statfs(2) / fstatfs(2) / getmntinfo(3)
+//
+// The sandbox presents a single local APFS-like volume. SQLite's
+// `unixOpen` calls fstatfs(fd, &fs) after opening a database and compares
+// `f_fstypename` with "msdos"/"exfat" (filesystems whose fcntl locks are
+// unreliable); anything else takes the normal locking path. The other
+// fields feed free-space checks, so report a large, stable volume.
+// ---------------------------------------------------------------------------
+
+/// `sizeof(struct statfs)` on 64-bit Darwin.
+const DARWIN_STATFS_SIZE: GuestUSize = 2168;
+
+fn darwin_statfs_bytes() -> [u8; DARWIN_STATFS_SIZE as usize] {
+    const BLOCK: u64 = 4096;
+    let mut buf = [0u8; DARWIN_STATFS_SIZE as usize];
+    let put32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put64 = |buf: &mut [u8], off: usize, v: u64| {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    put32(&mut buf, 0, BLOCK as u32); // f_bsize
+    put32(&mut buf, 4, BLOCK as u32); // f_iosize
+    put64(&mut buf, 8, 1 << 24); // f_blocks (64 GiB at 4 KiB blocks)
+    put64(&mut buf, 16, 1 << 23); // f_bfree
+    put64(&mut buf, 24, 1 << 23); // f_bavail
+    put64(&mut buf, 32, 1 << 20); // f_files
+    put64(&mut buf, 40, 1 << 19); // f_ffree
+    put32(&mut buf, 56, GUEST_UID); // f_owner
+    put32(&mut buf, 64, 0x1000); // f_flags: MNT_LOCAL
+    buf[72..77].copy_from_slice(b"apfs\0"); // f_fstypename
+    buf[88..90].copy_from_slice(b"/\0"); // f_mntonname
+    buf[1112..1127].copy_from_slice(b"/dev/disk0s1s1"); // f_mntfromname
+    buf
+}
+
+fn s_fstatfs(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let out = regs.arg_int(1);
+    if out == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // fstatfs(2) fails when the descriptor is not open; mirror that by
+    // asking the host for the file status first.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(host_fd, &mut st) } != 0 {
+        fail(env, regs, host_errno_darwin());
+        return;
+    }
+    let raw = darwin_statfs_bytes();
+    // SAFETY: `out` is the caller's 2168-byte struct statfs buffer.
+    unsafe { guest_write(out, &raw) };
+    regs.set_ret_i64(0);
+}
+
+fn s_statfs(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let out = regs.arg_int(1);
+    if out == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let host_path = resolve_guest(env, &path);
+    match std::fs::metadata(&host_path) {
+        Ok(_) => {
+            let raw = darwin_statfs_bytes();
+            // SAFETY: `out` is the caller's 2168-byte struct statfs buffer.
+            unsafe { guest_write(out, &raw) };
+            regs.set_ret_i64(0);
+        }
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+/// `int getmntinfo(struct statfs **mntbufp, int flags)` — one mounted
+/// volume. Darwin keeps the array in libc's static storage; the emulator
+/// hands out a guest allocation instead.
+fn s_getmntinfo(env: &mut Environment, regs: &mut Regs) {
+    let out = regs.arg_int(0);
+    if out == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let p = guest_malloc(DARWIN_STATFS_SIZE);
+    if p.is_null() {
+        fail(env, regs, DENOMEM);
+        return;
+    }
+    let raw = darwin_statfs_bytes();
+    let addr = p.to_bits();
+    // SAFETY: fresh DARWIN_STATFS_SIZE allocation.
+    unsafe {
+        guest_write(addr, &raw);
+        crate::guest_write_u64(out, addr);
+    }
+    regs.set_ret_i64(1);
 }
 
 fn s_mkdir(env: &mut Environment, regs: &mut Regs) {
@@ -13660,6 +13791,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("fseeko", s_fseek));
     table.push(("fstat", s_fstat));
     table.push(("fstatat", s_fstatat));
+    table.push(("fstatfs", s_fstatfs));
     table.push(("fsync", s_fsync));
     table.push(("ftell", s_ftell));
     table.push(("ftello", s_ftell));
@@ -13668,6 +13800,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("futimes", s_futimes));
     table.push(("fwide", s_fwide));
     table.push(("fwrite", s_fwrite));
+    table.push(("getmntinfo", s_getmntinfo));
     table.push(("getchar", s_getchar));
     table.push(("getcwd", s_getcwd));
     table.push(("getdelim", s_getdelim));
@@ -13843,6 +13976,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("setstate", s_setstate));
     table.push(("random", s_random));
     table.push(("pread", s_pread));
+    table.push(("pwrite", s_pwrite));
     table.push(("read", s_read));
     table.push(("readdir", s_readdir));
     table.push(("readlink", s_readlink));
@@ -13894,6 +14028,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("srandom", s_srandom));
     table.push(("sscanf", s_sscanf));
     table.push(("stat", s_stat));
+    table.push(("statfs", s_statfs));
     table.push(("strcasecmp", s_strcasecmp));
     table.push(("strcat", s_strcat));
     table.push(("strchr", s_strchr));
@@ -15585,5 +15720,79 @@ mod abort_policy_tests {
             s_abort(&mut env, &mut regs);
         }));
         assert!(stopped.is_err(), "the budget must eventually stop the run");
+    }
+}
+
+#[cfg(test)]
+mod statfs_tests {
+    use super::*;
+    use std::os::unix::io::AsRawFd;
+
+    #[test]
+    fn fstatfs_and_statfs_report_apfs_for_the_sandbox() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        let dir = std::env::temp_dir().join(format!("i2d64-statfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("db.sqlite");
+        std::fs::write(&file, b"x").unwrap();
+        let host = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file)
+            .unwrap();
+        let host_fd = host.as_raw_fd();
+        state(&mut env).libc.fd_map.insert(3, host_fd);
+
+        let buf = guest_malloc(DARWIN_STATFS_SIZE).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = 3;
+        regs.x[1] = buf;
+        s_fstatfs(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(
+            crate::guest_cstring(&env, buf + 72).as_deref(),
+            Some("apfs"),
+            "f_fstypename"
+        );
+        assert_eq!(
+            unsafe { crate::guest_read_u32(buf + 64) },
+            0x1000,
+            "MNT_LOCAL"
+        );
+        assert_eq!(unsafe { crate::guest_read_u64(buf + 8) }, 1 << 24);
+
+        // An unmapped guest fd is EBADF.
+        let mut regs = Regs::new();
+        regs.x[0] = 99;
+        regs.x[1] = buf;
+        s_fstatfs(&mut env, &mut regs);
+        assert_eq!(regs.x[0], u64::MAX, "errors return -1");
+
+        // statfs() on a host path (temp_dir is the default sandbox root).
+        let path = format!("{}\0", file.to_string_lossy());
+        let p = guest_malloc(path.len() as GuestUSize).to_bits();
+        unsafe { crate::guest_write(p, path.as_bytes()) };
+        let mut regs = Regs::new();
+        regs.x[0] = p;
+        regs.x[1] = buf;
+        s_statfs(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+
+        // getmntinfo returns one volume and writes its pointer to *mntbufp.
+        let out = guest_malloc(8).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = out;
+        s_getmntinfo(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+        let mnt = unsafe { crate::guest_read_u64(out) };
+        assert_eq!(
+            crate::guest_cstring(&env, mnt + 72).as_deref(),
+            Some("apfs")
+        );
+
+        state(&mut env).libc.fd_map.remove(&3);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

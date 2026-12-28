@@ -1,3 +1,31 @@
+## Round 66 — statfs/fstatfs/getmntinfo (`_fstatfs`)
+
+After the malloc-zone fix BiliBili's SQLite layer progressed into
+`unixOpen` and stopped at `missing:_fstatfs`. SQLite calls
+`fstatfs(fd, &statfs)` right after `open()` and compares `f_fstypename` with
+`"msdos"`/`"exfat"` (filesystems whose `fcntl` locking SQLite works around);
+the other fields feed free-space checks.
+
+- Implemented `fstatfs`, `statfs` and `getmntinfo` in
+  `crates/i2d64-hle/src/libc.rs` with a 2168-byte 64-bit Darwin
+  `struct statfs`: a single local APFS-like volume (`f_bsize`/`f_iosize`
+  4096, `f_fstypename` "apfs", `f_mntonname` "/", `f_mntfromname`
+  "/dev/disk0s1s1", `f_flags` MNT_LOCAL, `f_owner` the emulated uid 501,
+  64 GiB total / 32 GiB free). `fstatfs` checks the guest fd map and then
+  the host descriptor (EBADF for unknown/closed fds); `statfs` checks the
+  sandbox path exists (ENOENT otherwise); `getmntinfo` returns one volume
+  through a guest allocation. A missing `f_fstypename` match is what SQLite
+  needs to take its normal locking path.
+- Also registered `pwrite` (host `pwrite` on the mapped descriptor, the
+  twin of the existing `pread`): the same binary imports it and it was not
+  implemented.
+- Unit test `statfs_tests`: `fstatfs` on an opened host file reports
+  `f_fstypename` "apfs", MNT_LOCAL and the block counts; an unmapped fd
+  returns -1/EBADF; `statfs` on a host path succeeds; `getmntinfo` returns
+  one entry with the same volume.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt on the new code.
+
 ## Round 65 — Darwin malloc zone API (`_malloc_default_zone`)
 
 After the round-64 semaphore fix the YYDiskCache boot path completes

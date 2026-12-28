@@ -42,6 +42,10 @@ clearly — nothing silently fakes success (unless the opt-in
   `introspect` table (heap enumeration) is NULL. Zone function pointers are
   looked up when the zone is built, which is why zones are created lazily at
   the first zone call rather than in `libc::init`.
+- Filesystem type queries are synthesized: `statfs`/`fstatfs`/`getmntinfo`
+  always report one local APFS volume (4 KiB blocks, 64 GiB total with 32 GiB
+  free, mount point "/", `f_owner` = the emulated uid 501) for the sandbox;
+  no real host mount information is exposed.
 - `pthread` functions are not yet registered (the pthread module
   lands with threading support). Guest code calling them hits the
   unimplemented path.
