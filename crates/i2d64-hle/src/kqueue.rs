@@ -244,7 +244,11 @@ fn kevent(env: &mut Environment, regs: &Regs) -> Result<usize, i32> {
         return Ok(0);
     }
     let mut ready = vec![libc::epoll_event { events: 0, u64: 0 }; output_count.min(4096)];
-    let count = wait(env, queue_fd, epoll, &mut ready, timeout)?;
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter("kevent", regs.pc, tid);
+    let result = wait(env, queue_fd, epoll, &mut ready, timeout);
+    i2d64_log::blocked_wait_leave();
+    let count = result?;
     let queue = state(env).libc.event_queues.get_mut(&queue_fd).unwrap();
     let mut written = 0;
     for event in ready.into_iter().take(count) {

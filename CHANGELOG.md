@@ -42,6 +42,35 @@ with no further HLE calls from any thread.
   entries, so the report falls back to the fast ring as before.
 - **Unit tests**: the blocked breadcrumb keeps a nested-wait stack and reports
   the main thread plus a worker thread.
+- **Third report**: the main thread is parked in `dispatch_semaphore_wait` at
+  `bili-universal` pc 0x1561fbd60; during that wait the pump drained exactly
+  one queued block and the semaphore still never fired, and no other guest
+  thread sits in an instrumented HLE wait. The signal source is therefore
+  outside the main queue and outside the instrumented waits. Blocking host
+  calls now record the same per-thread breadcrumbs: network
+  `connect`/`bind`/`listen`/`accept`/`shutdown`/`getsockname`/`getpeername`/
+  `sendto`/`recvfrom`/`sendmsg`/`recvmsg`/`get`/`setsockopt`/`getaddrinfo`
+  (`crates/i2d64-hle/src/network.rs`), `sleep`/`usleep`/`nanosleep`, `select`,
+  `poll` (`crates/i2d64-hle/src/libc.rs`) and `kevent`
+  (`crates/i2d64-hle/src/kqueue.rs`). `select` and `poll` now also release the
+  emulator-wide environment lock while the host call blocks: they used to hold
+  it for the whole wait, freezing every other guest thread (and every
+  dispatching HLE call) for the duration.
+- **Fourth report**: still only the main thread is reported (parked in
+  `dispatch_semaphore_wait`, one queued block drained, semaphore never
+  signalled), and no worker shows up in any instrumented wait - so the
+  signaller is either a thread blocked in a host call that held the environment
+  lock (`read`/`write`, `NSThread sleepForTimeInterval:`), a guest-side spin,
+  or an event source that never runs. Changes:
+  - `read`/`write` (`s_read`/`s_write`) now release the environment lock around
+    the host call and record `<blocked> read`/`write`; `NSThread
+    sleepForTimeInterval:` does the same (it used to sleep up to 60 s holding
+    the emulator-wide lock).
+  - `i2d64_log` keeps the most recent completed HLE call per guest thread
+    (`<thread> [tid N] last HLE call name (pc 0x..)`, main thread omitted), so
+    a watchdog report shows whether any worker thread ever ran and what it did
+    last, even if it is now spinning in guest code or blocked outside an
+    instrumented wait.
 - **Unit tests**: a queued block whose entry is the `dispatch_semaphore_signal`
   HLE stub is drained inside the wait and releases it; a pumped wait still
   honours its deadline.

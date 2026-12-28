@@ -3387,22 +3387,32 @@ fn s_tzset(_env: &mut Environment, _regs: &mut Regs) {
 }
 
 // A guest can sleep while another thread enters HLE and signals it.
-fn sleep_unlocked<T>(env: &Environment, sleep: impl FnOnce() -> T) -> T {
+fn sleep_unlocked<T>(
+    env: &Environment,
+    label: &'static str,
+    pc: u64,
+    sleep: impl FnOnce() -> T,
+) -> T {
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter(label, pc, tid);
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let result = sleep();
     lock.reacquire(depth);
+    i2d64_log::blocked_wait_leave();
     result
 }
 
 fn s_sleep(env: &mut Environment, regs: &mut Regs) {
     let seconds = regs.arg_u32(0);
-    regs.set_ret_u32(sleep_unlocked(env, || unsafe { libc::sleep(seconds) }));
+    regs.set_ret_u32(sleep_unlocked(env, "sleep", regs.pc, || unsafe {
+        libc::sleep(seconds)
+    }));
 }
 
 fn s_usleep(env: &mut Environment, regs: &mut Regs) {
     let microseconds = regs.arg_u32(0);
-    let error = sleep_unlocked(env, || unsafe {
+    let error = sleep_unlocked(env, "usleep", regs.pc, || unsafe {
         if libc::usleep(microseconds) == 0 {
             0
         } else {
@@ -3432,7 +3442,7 @@ fn s_nanosleep(env: &mut Environment, regs: &mut Regs) {
         tv_nsec: nanoseconds as libc::c_long,
     };
     let mut rem: libc::timespec = unsafe { std::mem::zeroed() };
-    let error = sleep_unlocked(env, || unsafe {
+    let error = sleep_unlocked(env, "nanosleep", regs.pc, || unsafe {
         if libc::nanosleep(&duration, &mut rem) == 0 {
             0
         } else {
@@ -3497,6 +3507,44 @@ fn host_write_fd(host_fd: i32, buf: &[u8]) -> Result<usize, i32> {
     } else {
         Ok(n as usize)
     }
+}
+
+/// `read(2)` on a host fd while the emulator-wide environment lock is
+/// released. A pipe/socket read can block indefinitely; holding the lock
+/// across it froze every other guest thread and every HLE dispatch (the
+/// watchdog then saw "no guest activity"). The wait is also recorded so a
+/// stalled worker shows up in the crash report as `<blocked> read`.
+fn host_read_fd_blocking(
+    env: &Environment,
+    pc: u64,
+    host_fd: i32,
+    buf: &mut [u8],
+) -> Result<usize, i32> {
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter("read", pc, tid);
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
+    let result = host_read_fd(host_fd, buf);
+    lock.reacquire(depth);
+    i2d64_log::blocked_wait_leave();
+    result
+}
+
+/// `write(2)` counterpart of [host_read_fd_blocking].
+fn host_write_fd_blocking(
+    env: &Environment,
+    pc: u64,
+    host_fd: i32,
+    buf: &[u8],
+) -> Result<usize, i32> {
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter("write", pc, tid);
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
+    let result = host_write_fd(host_fd, buf);
+    lock.reacquire(depth);
+    i2d64_log::blocked_wait_leave();
+    result
 }
 
 fn host_close_fd(host_fd: i32) {
@@ -6331,7 +6379,7 @@ fn s_read(env: &mut Environment, regs: &mut Regs) {
     let mut chunk = vec![0u8; 65536];
     while remaining > 0 {
         let want = remaining.min(chunk.len());
-        match host_read_fd(host_fd, &mut chunk[..want]) {
+        match host_read_fd_blocking(env, regs.pc, host_fd, &mut chunk[..want]) {
             Ok(0) => break,
             Ok(n) => {
                 // SAFETY: guest buffer per read(2) contract.
@@ -6427,7 +6475,7 @@ fn s_write(env: &mut Environment, regs: &mut Regs) {
         if guest_fd == 2 {
             log_guest_stderr(&data);
         }
-        match host_write_fd(host_fd, &data) {
+        match host_write_fd_blocking(env, regs.pc, host_fd, &data) {
             Ok(0) => break,
             Ok(n) => {
                 total += n;
@@ -8120,9 +8168,16 @@ fn s_select(env: &mut Environment, regs: &mut Regs) {
     } else {
         std::ptr::null_mut()
     };
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter("select", regs.pc, tid);
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
     let r = unsafe { libc::select(maxhost, rp, wp, ep, tv_ptr) };
-    if r < 0 {
-        fail(env, regs, host_errno_darwin());
+    let error = (r < 0).then(host_errno_darwin);
+    lock.reacquire(depth);
+    i2d64_log::blocked_wait_leave();
+    if let Some(error) = error {
+        fail(env, regs, error);
         return;
     }
     // Clear the guest sets and set the ready bits.
@@ -8184,6 +8239,10 @@ fn s_poll(env: &mut Environment, regs: &mut Regs) {
         });
         guest_fds.push(gfd);
     }
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter("poll", regs.pc, tid);
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
     let r = unsafe {
         libc::poll(
             if nfds > 0 {
@@ -8195,8 +8254,11 @@ fn s_poll(env: &mut Environment, regs: &mut Regs) {
             timeout,
         )
     };
-    if r < 0 {
-        fail(env, regs, host_errno_darwin());
+    let error = (r < 0).then(host_errno_darwin);
+    lock.reacquire(depth);
+    i2d64_log::blocked_wait_leave();
+    if let Some(error) = error {
+        fail(env, regs, error);
         return;
     }
     for (i, p) in pfds.iter().enumerate() {

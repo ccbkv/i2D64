@@ -1968,11 +1968,17 @@ fn hm_perform_selector_delay(
     nsthread_run_selector(env, selector, recv, object, delay);
 }
 
-fn hm_nsthread_sleep(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_nsthread_sleep(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     // sleepForTimeInterval:
     let secs = f64::from_bits(regs.x[2]);
     if secs.is_finite() && secs > 0.0 {
+        let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+        i2d64_log::blocked_wait_enter("NSThread sleepForTimeInterval:", regs.pc, tid);
+        let lock = env.lock.clone();
+        let depth = lock.release_all();
         std::thread::sleep(std::time::Duration::from_secs_f64(secs.min(60.0)));
+        lock.reacquire(depth);
+        i2d64_log::blocked_wait_leave();
     }
     regs.set_ret_int(0);
 }

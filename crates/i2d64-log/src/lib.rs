@@ -315,6 +315,21 @@ static FAST_CALL_PC: [AtomicU64; FAST_CALL_SLOTS] = [const { AtomicU64::new(0) }
 static FAST_CALL_AUX: [AtomicU64; FAST_CALL_SLOTS] = [const { AtomicU64::new(0) }; FAST_CALL_SLOTS];
 static FAST_CALL_SEQ: AtomicU64 = AtomicU64::new(0);
 
+// Most recent completed HLE call per guest thread (slot = tid & 63). The
+// recent-call ring can be filled with one busy thread's calls; this keeps one
+// line per thread so a stalled report can still say what every worker thread
+// last did, even one that is spinning in guest code rather than waiting.
+const THREAD_CALL_SLOTS: usize = 64;
+const THREAD_CALL_MASK: usize = THREAD_CALL_SLOTS - 1;
+static THREAD_CALL_PTR: [AtomicU64; THREAD_CALL_SLOTS] =
+    [const { AtomicU64::new(0) }; THREAD_CALL_SLOTS];
+static THREAD_CALL_LEN: [AtomicU64; THREAD_CALL_SLOTS] =
+    [const { AtomicU64::new(0) }; THREAD_CALL_SLOTS];
+static THREAD_CALL_PC: [AtomicU64; THREAD_CALL_SLOTS] =
+    [const { AtomicU64::new(0) }; THREAD_CALL_SLOTS];
+static THREAD_CALL_TID: [AtomicU64; THREAD_CALL_SLOTS] =
+    [const { AtomicU64::new(0) }; THREAD_CALL_SLOTS];
+
 /// One breadcrumb: which HLE symbol ran, from which guest PC, with what
 /// return value. Cheap enough for every dispatch.
 pub fn note_call_fast(sym: &str, pc: u64, ret: u64, tid: u32) {
@@ -328,6 +343,11 @@ pub fn note_call_fast(sym: &str, pc: u64, ret: u64, tid: u32) {
     );
     FAST_CALL_LEN[i].store(sym.len() as u64, std::sync::atomic::Ordering::Relaxed);
     FAST_CALL_PTR[i].store(sym.as_ptr() as u64, std::sync::atomic::Ordering::Release);
+    let slot = (tid as usize) & THREAD_CALL_MASK;
+    THREAD_CALL_TID[slot].store(tid as u64, std::sync::atomic::Ordering::Relaxed);
+    THREAD_CALL_PC[slot].store(pc, std::sync::atomic::Ordering::Relaxed);
+    THREAD_CALL_LEN[slot].store(sym.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    THREAD_CALL_PTR[slot].store(sym.as_ptr() as u64, std::sync::atomic::Ordering::Release);
 }
 
 /// The breadcrumbs, oldest first: `symbol (pc 0x..) -> 0x.. [tid N]`.
@@ -354,6 +374,36 @@ pub fn recent_calls_fast() -> Vec<String> {
         ));
     }
     out.extend(blocked_calls());
+    out.extend(thread_last_calls());
+    out
+}
+
+/// One line per worker thread seen so far: its most recent completed HLE call.
+/// The main thread (tid 1) is omitted because its calls are already in the
+/// recent-call list; threads that never called HLE have no entry.
+pub fn thread_last_calls() -> Vec<String> {
+    let mut out = Vec::new();
+    for slot in 0..THREAD_CALL_SLOTS {
+        let ptr = THREAD_CALL_PTR[slot].load(std::sync::atomic::Ordering::Acquire);
+        if ptr == 0 {
+            continue;
+        }
+        let tid = THREAD_CALL_TID[slot].load(std::sync::atomic::Ordering::Relaxed);
+        if tid == 1 {
+            continue;
+        }
+        let len =
+            (THREAD_CALL_LEN[slot].load(std::sync::atomic::Ordering::Relaxed) as usize).min(256);
+        let pc = THREAD_CALL_PC[slot].load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the name strings live in the process-global dyld entry
+        // registry (never dropped); the length is capped above.
+        let name = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr as *const u8, len))
+        };
+        out.push(format!(
+            "<thread> [tid {tid}] last HLE call {name} (pc {pc:#x})"
+        ));
+    }
     out
 }
 
@@ -783,6 +833,7 @@ pub fn recent_calls() -> Vec<String> {
     // always-on breadcrumbs (and appends the blocked wait itself).
     if !out.is_empty() {
         out.extend(blocked_calls());
+        out.extend(thread_last_calls());
     }
     out
 }
@@ -808,6 +859,9 @@ pub fn clear_buffers() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    for slot in THREAD_CALL_PTR.iter() {
+        slot.store(0, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// `log!`-style macro for errors: things that should not happen.
@@ -1098,6 +1152,21 @@ mod tests {
         assert!(crumbs.iter().any(|c| c.contains("fread") && c.contains("0x10000234")));
         assert!(crumbs.iter().any(|c| c.contains("fclose")));
         assert!(crumbs.iter().any(|c| c.contains("-> 0x2a")));
+    }
+
+    #[test]
+    fn thread_last_calls_reports_workers_but_not_main() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_buffers();
+        note_call_fast("objc_msgSend", 0x1000_1111, 0, 1);
+        note_call_fast("recvfrom", 0x1000_2222, 0, 7);
+        let lines = thread_last_calls();
+        assert!(!lines.iter().any(|l| l.contains("[tid 1]")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("[tid 7] last HLE call recvfrom (pc 0x10002222)")));
+        assert!(lines.len() == 1);
+        clear_buffers();
     }
 
     #[test]

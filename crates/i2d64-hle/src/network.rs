@@ -32,7 +32,14 @@ fn guest_fd(env: &mut Environment, fd: i32) -> Result<i32, i32> {
     state(env).libc.host_fd(fd).ok_or(DARWIN_EBADF)
 }
 
-fn blocking_call(env: &Environment, operation: impl FnOnce() -> i64) -> Result<i64, i32> {
+fn blocking_call(
+    env: &Environment,
+    regs: &Regs,
+    label: &'static str,
+    operation: impl FnOnce() -> i64,
+) -> Result<i64, i32> {
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter(label, regs.pc, tid);
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let returned = operation();
@@ -42,6 +49,7 @@ fn blocking_call(env: &Environment, operation: impl FnOnce() -> i64) -> Result<i
         Ok(returned)
     };
     lock.reacquire(depth);
+    i2d64_log::blocked_wait_leave();
     result
 }
 
@@ -167,7 +175,7 @@ fn on_socket(
 fn connect(env: &mut Environment, regs: &mut Regs) {
     on_socket(env, regs, |env, regs, fd| {
         let address = SocketAddress::from_guest(regs.x[1], regs.arg_u32(2))?;
-        blocking_call(env, || unsafe {
+        blocking_call(env, regs, "connect", || unsafe {
             host::connect(fd, address.as_ptr(), address.len) as i64
         })
     });
@@ -176,7 +184,7 @@ fn connect(env: &mut Environment, regs: &mut Regs) {
 fn bind(env: &mut Environment, regs: &mut Regs) {
     on_socket(env, regs, |env, regs, fd| {
         let address = SocketAddress::from_guest(regs.x[1], regs.arg_u32(2))?;
-        blocking_call(env, || unsafe {
+        blocking_call(env, regs, "bind", || unsafe {
             host::bind(fd, address.as_ptr(), address.len) as i64
         })
     });
@@ -184,13 +192,15 @@ fn bind(env: &mut Environment, regs: &mut Regs) {
 
 fn listen(env: &mut Environment, regs: &mut Regs) {
     on_socket(env, regs, |env, regs, fd| {
-        blocking_call(env, || unsafe { host::listen(fd, regs.arg_i32(1)) as i64 })
+        blocking_call(env, regs, "listen", || unsafe {
+            host::listen(fd, regs.arg_i32(1)) as i64
+        })
     });
 }
 
 fn shutdown(env: &mut Environment, regs: &mut Regs) {
     on_socket(env, regs, |env, regs, fd| {
-        blocking_call(env, || unsafe {
+        blocking_call(env, regs, "shutdown", || unsafe {
             host::shutdown(fd, regs.arg_i32(1)) as i64
         })
     });
@@ -199,7 +209,7 @@ fn shutdown(env: &mut Environment, regs: &mut Regs) {
 fn accept(env: &mut Environment, regs: &mut Regs) {
     let mut address = SocketAddress::output();
     let result = guest_fd(env, regs.arg_i32(0)).and_then(|fd| {
-        blocking_call(env, || unsafe {
+        blocking_call(env, regs, "accept", || unsafe {
             host::accept(fd, address.as_mut_ptr(), &mut address.len) as i64
         })
     });
@@ -216,7 +226,8 @@ fn accept(env: &mut Environment, regs: &mut Regs) {
 fn socket_name(env: &mut Environment, regs: &mut Regs, peer: bool) {
     on_socket(env, regs, |env, regs, fd| {
         let mut address = SocketAddress::output();
-        let result = blocking_call(env, || unsafe {
+        let label = if peer { "getpeername" } else { "getsockname" };
+        let result = blocking_call(env, regs, label, || unsafe {
             let query = if peer {
                 host::getpeername
             } else {
@@ -261,7 +272,7 @@ fn send_to(env: &mut Environment, regs: &mut Regs, has_address: bool) {
         let (address, length) = address
             .as_ref()
             .map_or((ptr::null(), 0), |a| (a.as_ptr(), a.len));
-        blocking_call(env, || unsafe {
+        blocking_call(env, regs, "sendto", || unsafe {
             host::sendto(
                 fd,
                 regs.x[1] as *const _,
@@ -277,7 +288,7 @@ fn send_to(env: &mut Environment, regs: &mut Regs, has_address: bool) {
 fn receive_from(env: &mut Environment, regs: &mut Regs, has_address: bool) {
     on_socket(env, regs, |env, regs, fd| {
         let mut address = SocketAddress::output();
-        let result = blocking_call(env, || unsafe {
+        let result = blocking_call(env, regs, "recvfrom", || unsafe {
             host::recvfrom(
                 fd,
                 regs.x[1] as *mut _,
@@ -342,10 +353,12 @@ fn socket_message(env: &mut Environment, regs: &mut Regs, sending: bool) {
         }
         let flags = message_flags(regs.arg_i32(2), sending);
         if sending {
-            return blocking_call(env, || unsafe { host::sendmsg(fd, &message, flags) as i64 });
+            return blocking_call(env, regs, "sendmsg", || unsafe {
+                host::sendmsg(fd, &message, flags) as i64
+            });
         }
         // Leave ancillary messages in the host so descriptor rights cannot cross into the guest.
-        let received = blocking_call(env, || unsafe {
+        let received = blocking_call(env, regs, "recvmsg", || unsafe {
             host::recvmsg(fd, &mut message, flags) as i64
         })?;
         address.len = message.msg_namelen;
@@ -397,7 +410,7 @@ fn socket_option(env: &mut Environment, regs: &mut Regs, reading: bool) {
             return Err(DARWIN_EINVAL);
         }
         if reading {
-            let result = blocking_call(env, || unsafe {
+            let result = blocking_call(env, regs, "getsockopt", || unsafe {
                 host::getsockopt(fd, level, name, regs.x[3] as *mut _, regs.x[4] as *mut _) as i64
             })?;
             if level == host::SOL_SOCKET
@@ -414,7 +427,7 @@ fn socket_option(env: &mut Environment, regs: &mut Regs, reading: bool) {
             }
             Ok(result)
         } else {
-            blocking_call(env, || unsafe {
+            blocking_call(env, regs, "setsockopt", || unsafe {
                 host::setsockopt(fd, level, name, regs.x[3] as *const _, regs.arg_u32(4)) as i64
             })
         }
@@ -460,6 +473,8 @@ fn address_info(env: &mut Environment, regs: &mut Regs) {
     }
 
     let mut native = ptr::null_mut();
+    let tid = i2d64_core::thread::current_guest_thread_id() as u32;
+    i2d64_log::blocked_wait_enter("getaddrinfo", regs.pc, tid);
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let result = unsafe {
@@ -476,6 +491,7 @@ fn address_info(env: &mut Environment, regs: &mut Regs) {
         None
     };
     lock.reacquire(depth);
+    i2d64_log::blocked_wait_leave();
     if let Some(error) = system_error {
         crate::set_errno(env, error);
     }

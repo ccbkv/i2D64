@@ -79,6 +79,19 @@ clearly — nothing silently fakes success (unless the opt-in
   `semaphore_wait`, `mach_msg(receive)` and the once/guard initializer waits.
   `mach_msg` receive loops also drain queued main-queue blocks while they
   wait.
+- Network host calls (`connect`/`bind`/`listen`/`accept`/`shutdown`/
+  `getsockname`/`getpeername`/`sendto`/`recvfrom`/`sendmsg`/`recvmsg`/
+  `get`/`setsockopt`/`getaddrinfo`), `sleep`/`usleep`/`nanosleep`, `select`,
+  `poll` and `kevent` record the same per-thread breadcrumbs while their host
+  call runs, so a worker stuck there shows up in a watchdog report too.
+  `select`/`poll`, `read`/`write` and `NSThread sleepForTimeInterval:` release
+  the environment lock while the host call blocks. The stdio path
+  (`stdio_fill`/`write_all_guest_fd`) still holds the lock across host I/O.
+- Crash reports also carry one `<thread> [tid N] last HLE call name (pc 0x..)`
+  line per worker thread seen so far (the main thread is omitted because its
+  calls are already in the recent-call list), showing that a worker exists and
+  what it last did even when it is spinning in guest code or blocked outside
+  an instrumented wait.
 
 ## Swift
 
