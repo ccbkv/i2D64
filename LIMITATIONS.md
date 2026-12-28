@@ -30,6 +30,18 @@ clearly — nothing silently fakes success (unless the opt-in
 - libxml2 is a builder-only subset (`crates/i2d64-hle/src/xml.rs`). Documents
   created by `xmlNewDoc` are opaque to the guest, parsing entry points
   (`xmlReadMemory`, XPath, `xmlTextReader*`) stay unimplemented.
+- Darwin malloc zones (`<malloc/malloc.h>`) are emulated on top of the guest
+  heap: `malloc_default_zone`/`malloc_create_zone` return a synthesized
+  `malloc_zone_t` whose function slots dispatch to the same handlers as the
+  exported `malloc_zone_*` functions, `malloc_zones` starts as a two-zone
+  array (default + purgeable) and grows as zones are created, and
+  `malloc_get_all_zones` returns that array. `malloc_logger` is a writable
+  cell but the emulated allocator never calls it (allocation monitors such as
+  OOMDetector install their hook there and see no callbacks);
+  `malloc_zone_statistics` reports whole-heap totals for every zone and the
+  `introspect` table (heap enumeration) is NULL. Zone function pointers are
+  looked up when the zone is built, which is why zones are created lazily at
+  the first zone call rather than in `libc::init`.
 - `pthread` functions are not yet registered (the pthread module
   lands with threading support). Guest code calling them hits the
   unimplemented path.

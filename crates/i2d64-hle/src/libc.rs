@@ -239,6 +239,17 @@ pub struct LibcState {
     /// sandbox mutation calls [`LibcState::invalidate_stat_cache`], so a
     /// cached entry can never be observed stale by the guest.
     pub stat_cache: HashMap<(String, bool), Result<[u8; 144], i32>>,
+    /// Guest address of the synthesized default `malloc_zone_t` (0 until
+    /// the first zone call creates it; see the malloc-zone section).
+    pub malloc_default_zone: GuestUSize,
+    /// Guest array of zone pointers backing `malloc_get_all_zones` and
+    /// the `malloc_zones` variable.
+    pub malloc_zones_array: GuestUSize,
+    /// Guest cell holding the `malloc_zones` variable (pointer to
+    /// `malloc_zones_array`).
+    pub malloc_zones_cell: GuestUSize,
+    /// Every zone in `malloc_zones` order (default, purgeable, created).
+    pub malloc_zone_list: Vec<GuestUSize>,
 }
 
 impl Default for LibcState {
@@ -305,6 +316,10 @@ impl LibcState {
             locales: HashMap::new(),
             cc_cryptors: HashMap::new(),
             stat_cache: HashMap::new(),
+            malloc_default_zone: 0,
+            malloc_zones_array: 0,
+            malloc_zones_cell: 0,
+            malloc_zone_list: Vec::new(),
         }
     }
 
@@ -1888,6 +1903,392 @@ fn b_malloc_size(regs: &mut Regs) {
     // this allocator handed out; zero for anything else, as Darwin does.
     let ptr = regs.arg_int(0);
     regs.set_ret_int(block_size(ptr));
+}
+
+// ---------------------------------------------------------------------------
+// Darwin malloc zones (`<malloc/malloc.h>`)
+//
+// `malloc_default_zone()` / `malloc_create_zone()` return a
+// `malloc_zone_t *`: a plain guest struct whose first three words are
+// reserved and whose remaining words are function pointers
+// (`size`, `malloc`, `calloc`, `valloc`, `free`, `realloc`, `destroy`,
+// `zone_name`, ...). SQLite's memory layer calls
+// `malloc_zone_malloc/free/realloc` and reads `zone->size` directly;
+// OOMDetector (compiled into BiliBili) creates its own zone, walks
+// `malloc_get_all_zones`, installs a `malloc_logger` hook and hooks the
+// default zone's `free`/`realloc` slots. The zone struct is therefore
+// synthesized once and the slots point at private HLE host stubs sharing
+// the implementations below; exported functions and slot calls behave
+// identically. The structs are allocated lazily because the host-stub
+// pool they reference is only mapped while loading the first image.
+// ---------------------------------------------------------------------------
+
+/// Size of a modern 64-bit `malloc_zone_t` (0x98 of defined fields in
+/// macOS 12+; 0xc8 is the reservation libmalloc itself uses in the app).
+const MALLOC_ZONE_BYTES: GuestUSize = 0xc8;
+const MZ_SIZE: GuestUSize = 0x10;
+const MZ_MALLOC: GuestUSize = 0x18;
+const MZ_CALLOC: GuestUSize = 0x20;
+const MZ_VALLOC: GuestUSize = 0x28;
+const MZ_FREE: GuestUSize = 0x30;
+const MZ_REALLOC: GuestUSize = 0x38;
+const MZ_DESTROY: GuestUSize = 0x40;
+const MZ_NAME: GuestUSize = 0x48;
+const MZ_BATCH_MALLOC: GuestUSize = 0x50;
+const MZ_BATCH_FREE: GuestUSize = 0x58;
+const MZ_INTROSPECT: GuestUSize = 0x60;
+const MZ_VERSION: GuestUSize = 0x68;
+const MZ_MEMALIGN: GuestUSize = 0x70;
+const MZ_FREE_DEFINITE_SIZE: GuestUSize = 0x78;
+const MZ_PRESSURE_RELIEF: GuestUSize = 0x80;
+const MZ_CLAIMED_ADDRESS: GuestUSize = 0x88;
+const MZ_TRY_FREE_DEFAULT: GuestUSize = 0x90;
+
+fn zone_alloc(size: GuestUSize) -> GuestUSize {
+    let ptr = guest_malloc(size);
+    if size > 0 && ptr.is_null() {
+        set_errno_bare(DENOMEM);
+        return 0;
+    }
+    heap_insert(ptr.to_bits(), size);
+    ptr.to_bits()
+}
+
+fn zone_calloc(count: GuestUSize, elem: GuestUSize) -> GuestUSize {
+    let ptr = guest_calloc(count, elem);
+    if ptr.is_null() {
+        set_errno_bare(DENOMEM);
+        return 0;
+    }
+    heap_insert(ptr.to_bits(), count.saturating_mul(elem));
+    ptr.to_bits()
+}
+
+fn zone_realloc(old_bits: GuestUSize, size: GuestUSize) -> GuestUSize {
+    let ptr = guest_realloc(MutPtr::from_bits(old_bits), size);
+    if ptr.is_null() {
+        set_errno_bare(DENOMEM);
+        return 0;
+    }
+    heap_remove(old_bits);
+    heap_insert(ptr.to_bits(), size);
+    ptr.to_bits()
+}
+
+fn zone_free(ptr_bits: GuestUSize) {
+    heap_remove(ptr_bits);
+    guest_free(MutPtr::from_bits(ptr_bits));
+}
+
+fn zone_aligned(align: GuestUSize, size: GuestUSize) -> GuestUSize {
+    let ptr = guest_aligned_alloc(align, size);
+    if ptr.is_null() {
+        set_errno_bare(DENOMEM);
+        return 0;
+    }
+    heap_insert(ptr.to_bits(), size);
+    ptr.to_bits()
+}
+
+fn build_malloc_zone(env: &mut Environment, name: GuestUSize) -> GuestUSize {
+    let p = guest_malloc(MALLOC_ZONE_BYTES);
+    if p.is_null() {
+        return 0;
+    }
+    let zone = p.to_bits();
+    // SAFETY: fresh MALLOC_ZONE_BYTES allocation, zeroed before fields
+    // are installed.
+    unsafe { crate::guest_write(zone, &[0u8; MALLOC_ZONE_BYTES as usize]) };
+    for (offset, symbol) in [
+        (MZ_SIZE, "i2d64_malloc_zone_size"),
+        (MZ_MALLOC, "i2d64_malloc_zone_malloc"),
+        (MZ_CALLOC, "i2d64_malloc_zone_calloc"),
+        (MZ_VALLOC, "i2d64_malloc_zone_valloc"),
+        (MZ_FREE, "i2d64_malloc_zone_free"),
+        (MZ_REALLOC, "i2d64_malloc_zone_realloc"),
+        (MZ_DESTROY, "i2d64_malloc_zone_destroy"),
+        (MZ_BATCH_MALLOC, "i2d64_malloc_zone_batch_malloc"),
+        (MZ_BATCH_FREE, "i2d64_malloc_zone_batch_free"),
+        (MZ_MEMALIGN, "i2d64_malloc_zone_memalign"),
+        (
+            MZ_FREE_DEFINITE_SIZE,
+            "i2d64_malloc_zone_free_definite_size",
+        ),
+        (MZ_PRESSURE_RELIEF, "i2d64_malloc_zone_pressure_relief"),
+        (MZ_CLAIMED_ADDRESS, "i2d64_malloc_zone_claimed_address"),
+        (MZ_TRY_FREE_DEFAULT, "i2d64_malloc_zone_try_free_default"),
+    ] {
+        if let Some(stub) = env.host_stub_for_symbol(symbol) {
+            // SAFETY: `zone` is the freshly allocated struct and `offset`
+            // is one of the field offsets defined above.
+            unsafe { crate::guest_write_u64(zone + offset, stub) };
+        }
+    }
+    // SAFETY: same allocation; `version` (unsigned) is 6 on current Darwin
+    // allocators, which advertises the memalign/free_definite_size slots.
+    unsafe {
+        crate::guest_write_u64(zone + MZ_NAME, name);
+        crate::guest_write(zone + MZ_VERSION, &6u32.to_le_bytes());
+    }
+    zone
+}
+
+/// Rebuild the guest zone-pointer array and publish it through the
+/// `malloc_zones` variable cell. Old arrays are left for the guest heap.
+fn rebuild_malloc_zone_array(env: &mut Environment) {
+    let zones = {
+        let s = state(env);
+        s.libc.malloc_zone_list.clone()
+    };
+    if zones.is_empty() {
+        return;
+    }
+    let p = guest_malloc((zones.len() * 8) as GuestUSize);
+    if p.is_null() {
+        return;
+    }
+    let array = p.to_bits();
+    for (i, zone) in zones.iter().enumerate() {
+        // SAFETY: `array` is an allocation of zones.len() pointers.
+        unsafe { crate::guest_write_u64(array + (i * 8) as GuestUSize, *zone) };
+    }
+    let cell = {
+        let s = state(env);
+        s.libc.malloc_zones_array = array;
+        s.libc.malloc_zones_cell
+    };
+    if cell != 0 {
+        // SAFETY: the cell is the registered `malloc_zones` variable.
+        unsafe { crate::guest_write_u64(cell, array) };
+    }
+}
+
+fn ensure_malloc_zones(env: &mut Environment) {
+    if state(env).libc.malloc_default_zone != 0 {
+        return;
+    }
+    let default_name = crate::guest_strdup("DefaultMallocZone");
+    let default_zone = build_malloc_zone(env, default_name);
+    let purgeable_name = crate::guest_strdup("DefaultPurgeableMallocZone");
+    let purgeable_zone = build_malloc_zone(env, purgeable_name);
+    {
+        let s = state(env);
+        s.libc.malloc_default_zone = default_zone;
+        s.libc.malloc_zone_list = vec![default_zone, purgeable_zone];
+    }
+    rebuild_malloc_zone_array(env);
+}
+
+fn s_malloc_default_zone(env: &mut Environment, regs: &mut Regs) {
+    ensure_malloc_zones(env);
+    let zone = state(env).libc.malloc_default_zone;
+    regs.set_ret_int(zone);
+}
+
+/// `malloc_create_zone(size_t start_size, unsigned flags)`: unregistered
+/// fresh zone. `malloc_set_zone_name` fills in `zone_name` afterwards.
+fn s_malloc_create_zone(env: &mut Environment, regs: &mut Regs) {
+    ensure_malloc_zones(env);
+    let zone = build_malloc_zone(env, 0);
+    if zone != 0 {
+        let s = state(env);
+        s.libc.malloc_zone_list.push(zone);
+    }
+    rebuild_malloc_zone_array(env);
+    regs.set_ret_int(zone);
+}
+
+fn s_malloc_set_zone_name(_env: &mut Environment, regs: &mut Regs) {
+    let zone = regs.arg_int(0);
+    let name = regs.arg_int(1);
+    if zone != 0 {
+        // SAFETY: `zone` is a zone struct with the name slot at MZ_NAME.
+        unsafe { crate::guest_write_u64(zone + MZ_NAME, name) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_malloc_get_zone_name(_env: &mut Environment, regs: &mut Regs) {
+    let zone = regs.arg_int(0);
+    let name = if zone != 0 {
+        // SAFETY: `zone` is a zone struct; MZ_NAME is its name slot.
+        unsafe { crate::guest_read_u64(zone + MZ_NAME) }
+    } else {
+        0
+    };
+    regs.set_ret_int(name);
+}
+
+fn s_malloc_destroy_zone(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+// Zone-slot and exported-function twins: x0 is always the zone, so the
+// remaining arguments line up (size at x1, calloc count/elem at x1/x2,
+// free ptr at x1, realloc ptr/size at x1/x2, memalign align/size at
+// x1/x2).
+fn s_malloc_zone_size(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(1);
+    regs.set_ret_int(block_size(ptr));
+}
+
+fn s_malloc_zone_malloc(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = zone_alloc(regs.arg_int(1));
+    regs.set_ret_int(ptr);
+}
+
+fn s_malloc_zone_calloc(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = zone_calloc(regs.arg_int(1), regs.arg_int(2));
+    regs.set_ret_int(ptr);
+}
+
+fn s_malloc_zone_valloc(_env: &mut Environment, regs: &mut Regs) {
+    let page = i2d64_core::memory::page_size();
+    let ptr = zone_aligned(page, regs.arg_int(1));
+    regs.set_ret_int(ptr);
+}
+
+fn s_malloc_zone_free(_env: &mut Environment, regs: &mut Regs) {
+    zone_free(regs.arg_int(1));
+    regs.set_ret_int(0);
+}
+
+fn s_malloc_zone_realloc(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = zone_realloc(regs.arg_int(1), regs.arg_int(2));
+    regs.set_ret_int(ptr);
+}
+
+fn s_malloc_zone_destroy(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+fn s_malloc_zone_memalign(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = zone_aligned(regs.arg_int(1), regs.arg_int(2));
+    regs.set_ret_int(ptr);
+}
+
+fn s_malloc_zone_batch_malloc(_env: &mut Environment, regs: &mut Regs) {
+    let size = regs.arg_int(1);
+    let results = regs.arg_int(2);
+    let num = regs.arg_int(3) as usize;
+    let mut done = 0usize;
+    for i in 0..num {
+        let p = zone_alloc(size);
+        if p == 0 {
+            break;
+        }
+        if results != 0 {
+            // SAFETY: the caller provided room for `num` result pointers.
+            unsafe { crate::guest_write_u64(results + (i * 8) as GuestUSize, p) };
+        }
+        done += 1;
+    }
+    regs.set_ret_int(done as GuestUSize);
+}
+
+fn s_malloc_zone_batch_free(_env: &mut Environment, regs: &mut Regs) {
+    let ptrs = regs.arg_int(1);
+    let num = regs.arg_int(2) as usize;
+    for i in 0..num {
+        let p = if ptrs != 0 {
+            // SAFETY: the caller provided `num` pointers.
+            unsafe { crate::guest_read_u64(ptrs + (i * 8) as GuestUSize) }
+        } else {
+            0
+        };
+        if p != 0 {
+            zone_free(p);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_malloc_zone_free_definite_size(_env: &mut Environment, regs: &mut Regs) {
+    zone_free(regs.arg_int(1));
+    regs.set_ret_int(0);
+}
+
+fn s_malloc_zone_pressure_relief(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+fn s_malloc_zone_claimed_address(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+fn s_malloc_zone_try_free_default(_env: &mut Environment, regs: &mut Regs) {
+    zone_free(regs.arg_int(1));
+    regs.set_ret_int(0);
+}
+
+/// `malloc_statistics_t` for the emulated heap: `{ unsigned blocks_in_use;
+/// size_t size_in_use, max_size_in_use, size_allocated; }`.
+fn s_malloc_zone_statistics(_env: &mut Environment, regs: &mut Regs) {
+    let dest = regs.arg_int(1);
+    if dest == 0 {
+        return;
+    }
+    let chunks = heap_chunks() as u32;
+    let bytes = heap_bytes();
+    let mut stats = [0u8; 32];
+    stats[0..4].copy_from_slice(&chunks.to_le_bytes());
+    stats[8..16].copy_from_slice(&bytes.to_le_bytes());
+    stats[16..24].copy_from_slice(&bytes.to_le_bytes());
+    stats[24..32].copy_from_slice(&bytes.to_le_bytes());
+    // SAFETY: the caller provided a malloc_statistics_t (32 bytes).
+    unsafe { crate::guest_write(dest, &stats) };
+}
+
+/// `kern_return_t malloc_get_all_zones(task, reader, vm_address_t **zones,
+/// unsigned *count)`. Guest memory is directly readable from the guest, so
+/// the identity readers apps pass are irrelevant: hand back the emulator's
+/// own zone-pointer array.
+fn s_malloc_get_all_zones(env: &mut Environment, regs: &mut Regs) {
+    ensure_malloc_zones(env);
+    let addresses = regs.arg_int(2);
+    let count = regs.arg_int(3);
+    let (array, n) = {
+        let s = state(env);
+        (s.libc.malloc_zones_array, s.libc.malloc_zone_list.len())
+    };
+    if addresses != 0 {
+        // SAFETY: `addresses` points at the caller's vm_address_t* slot.
+        unsafe { crate::guest_write_u64(addresses, array) };
+    }
+    if count != 0 {
+        // SAFETY: `count` points at the caller's unsigned slot.
+        unsafe { crate::guest_write(count, &(n as u32).to_le_bytes()) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_malloc_printf(env: &mut Environment, regs: &mut Regs) {
+    if let Some(fmt) = crate::guest_cstring(env, regs.arg_int(0)) {
+        i2d64_log::log_dbg!("[malloc_printf] {}", fmt);
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_malloc_zone_from_ptr(env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    if block_size(ptr) != 0 {
+        ensure_malloc_zones(env);
+        let zone = state(env).libc.malloc_default_zone;
+        regs.set_ret_int(zone);
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+/// `NSZone *NSZoneFromPointer(void *ptr)`: libobjc forwards this to
+/// `malloc_zone_from_ptr`, and callers like `NSAllocateObject` hand the
+/// result to the zone allocator. Always returning the default zone is the
+/// closest Darwin behaviour for pointers this allocator did not hand out
+/// (a NULL zone would be dereferenced by the allocator path).
+fn s_ns_zone_from_pointer(env: &mut Environment, regs: &mut Regs) {
+    ensure_malloc_zones(env);
+    let zone = state(env).libc.malloc_default_zone;
+    regs.set_ret_int(zone);
 }
 
 /// `struct mstats mstats(void)` — five `size_t` fields describing the live
@@ -10707,6 +11108,19 @@ pub fn init(env: &mut Environment) {
     env.register_hle_variable("environ", environ_cell);
     env.register_hle_variable("_environ", environ_cell);
 
+    // Darwin malloc zone globals. `malloc_zones` is a pointer to the zone
+    // array (`malloc_zones[0]` is the default zone, [1] the purgeable one);
+    // `malloc_logger` is a writable function-pointer cell that allocation
+    // monitors (OOMDetector is linked into BiliBili) install their hook in.
+    // The zones themselves are created lazily on the first zone call,
+    // because their function slots are host stubs and the trampoline pool
+    // is mapped later, while the first image is loaded.
+    let malloc_zones_cell = mkcell(0);
+    let malloc_logger_cell = mkcell(0);
+    state(env).libc.malloc_zones_cell = malloc_zones_cell;
+    env.register_hle_variable("malloc_zones", malloc_zones_cell);
+    env.register_hle_variable("malloc_logger", malloc_logger_cell);
+
     // getopt variables (optind starts at 1, opterr at 1).
     let opt_cells = [mkcell(1), mkcell(0), mkcell(0), mkcell(1), mkcell(0)];
     state(env).libc.opt_cells = opt_cells;
@@ -13321,6 +13735,66 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("mach_vm_write", s_mach_vm_write));
     table.push(("malloc", s_malloc));
     table.push(("malloc_size", s_malloc_size));
+    table.push(("malloc_create_zone", s_malloc_create_zone));
+    table.push(("malloc_default_zone", s_malloc_default_zone));
+    table.push(("malloc_destroy_zone", s_malloc_destroy_zone));
+    table.push(("malloc_get_all_zones", s_malloc_get_all_zones));
+    table.push(("malloc_get_zone_name", s_malloc_get_zone_name));
+    table.push(("malloc_printf", s_malloc_printf));
+    table.push(("malloc_set_zone_name", s_malloc_set_zone_name));
+    table.push(("malloc_zone_batch_free", s_malloc_zone_batch_free));
+    table.push(("malloc_zone_batch_malloc", s_malloc_zone_batch_malloc));
+    table.push(("malloc_zone_calloc", s_malloc_zone_calloc));
+    table.push(("malloc_zone_claimed_address", s_malloc_zone_claimed_address));
+    table.push(("malloc_zone_destroy", s_malloc_zone_destroy));
+    table.push(("malloc_zone_free", s_malloc_zone_free));
+    table.push((
+        "malloc_zone_free_definite_size",
+        s_malloc_zone_free_definite_size,
+    ));
+    table.push(("malloc_zone_from_ptr", s_malloc_zone_from_ptr));
+    table.push(("malloc_zone_malloc", s_malloc_zone_malloc));
+    table.push(("malloc_zone_memalign", s_malloc_zone_memalign));
+    table.push(("malloc_zone_pressure_relief", s_malloc_zone_pressure_relief));
+    table.push(("malloc_zone_realloc", s_malloc_zone_realloc));
+    table.push(("malloc_zone_size", s_malloc_zone_size));
+    table.push(("malloc_zone_statistics", s_malloc_zone_statistics));
+    table.push((
+        "malloc_zone_try_free_default",
+        s_malloc_zone_try_free_default,
+    ));
+    table.push(("malloc_zone_valloc", s_malloc_zone_valloc));
+    // Private names backing the function slots of the synthesized
+    // malloc_zone_t. They are not guest imports: build_malloc_zone resolves
+    // them to host stubs so `zone->size(...)`, `zone->free(...)` etc. are
+    // directly callable from guest code.
+    table.push(("i2d64_malloc_zone_size", s_malloc_zone_size));
+    table.push(("i2d64_malloc_zone_malloc", s_malloc_zone_malloc));
+    table.push(("i2d64_malloc_zone_calloc", s_malloc_zone_calloc));
+    table.push(("i2d64_malloc_zone_valloc", s_malloc_zone_valloc));
+    table.push(("i2d64_malloc_zone_free", s_malloc_zone_free));
+    table.push(("i2d64_malloc_zone_realloc", s_malloc_zone_realloc));
+    table.push(("i2d64_malloc_zone_destroy", s_malloc_zone_destroy));
+    table.push(("i2d64_malloc_zone_batch_malloc", s_malloc_zone_batch_malloc));
+    table.push(("i2d64_malloc_zone_batch_free", s_malloc_zone_batch_free));
+    table.push(("i2d64_malloc_zone_memalign", s_malloc_zone_memalign));
+    table.push((
+        "i2d64_malloc_zone_free_definite_size",
+        s_malloc_zone_free_definite_size,
+    ));
+    table.push((
+        "i2d64_malloc_zone_pressure_relief",
+        s_malloc_zone_pressure_relief,
+    ));
+    table.push((
+        "i2d64_malloc_zone_claimed_address",
+        s_malloc_zone_claimed_address,
+    ));
+    table.push((
+        "i2d64_malloc_zone_try_free_default",
+        s_malloc_zone_try_free_default,
+    ));
+    table.push(("NSZoneFromPointer", s_ns_zone_from_pointer));
     table.push(("mstats", s_mstats));
     table.push(("mallopt", s_mallopt));
     table.push(("memalign", s_memalign));
@@ -13995,6 +14469,116 @@ mod heap_stats_tests {
         regs.x[0] = 0x1_0000_0000;
         s_malloc_size(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn malloc_zone_function_slots_are_callable_from_guest_code() {
+        let _guard = HEAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = self::env();
+        // The zone struct's slots are host stubs, which need the trampoline
+        // pool; register_all supplies the private handler names.
+        env.ensure_host_pool(0x6000_0000)
+            .expect("host trampoline pool");
+        crate::register_all(&mut env);
+
+        let mut regs = Regs::new();
+        s_malloc_default_zone(&mut env, &mut regs);
+        let zone = regs.x[0];
+        assert_ne!(zone, 0);
+        for offset in [
+            MZ_SIZE, MZ_MALLOC, MZ_CALLOC, MZ_VALLOC, MZ_FREE, MZ_REALLOC, MZ_DESTROY,
+        ] {
+            assert_ne!(
+                unsafe { crate::guest_read_u64(zone + offset) },
+                0,
+                "zone slot at {offset:#x} must be a host stub"
+            );
+        }
+        let name = unsafe { crate::guest_read_u64(zone + MZ_NAME) };
+        assert_eq!(
+            crate::guest_cstring(&env, name).as_deref(),
+            Some("DefaultMallocZone")
+        );
+
+        // SQLite calls zone->malloc(zone, size) and zone->size(zone, ptr)
+        // directly through the struct, so exercise those two slots exactly
+        // as the guest does.
+        let malloc_slot = unsafe { crate::guest_read_u64(zone + MZ_MALLOC) };
+        let mut call = Regs::new();
+        call.x[0] = zone;
+        call.x[1] = 48;
+        i2d64_core::abi::call_guest_function(&mut env, malloc_slot, &mut call, &[], 0)
+            .expect("zone->malloc slot");
+        let block = call.x[0];
+        assert_ne!(block, 0);
+
+        let size_slot = unsafe { crate::guest_read_u64(zone + MZ_SIZE) };
+        let mut call = Regs::new();
+        call.x[0] = zone;
+        call.x[1] = block;
+        i2d64_core::abi::call_guest_function(&mut env, size_slot, &mut call, &[], 0)
+            .expect("zone->size slot");
+        assert_eq!(call.x[0], 48);
+
+        let free_slot = unsafe { crate::guest_read_u64(zone + MZ_FREE) };
+        let mut call = Regs::new();
+        call.x[0] = zone;
+        call.x[1] = block;
+        i2d64_core::abi::call_guest_function(&mut env, free_slot, &mut call, &[], 0)
+            .expect("zone->free slot");
+        assert_eq!(block_size(block), 0);
+    }
+
+    #[test]
+    fn malloc_create_zone_registers_and_exports_the_zone_list() {
+        let _guard = HEAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = self::env();
+        env.ensure_host_pool(0x6000_0000)
+            .expect("host trampoline pool");
+        crate::register_all(&mut env);
+
+        let mut regs = Regs::new();
+        s_malloc_default_zone(&mut env, &mut regs);
+        let default_zone = regs.x[0];
+        assert_ne!(default_zone, 0);
+
+        let mut regs = Regs::new();
+        s_malloc_create_zone(&mut env, &mut regs);
+        let created = regs.x[0];
+        assert_ne!(created, 0);
+        assert_ne!(created, default_zone);
+        let name = crate::guest_strdup("OOMDetector");
+        let mut regs = Regs::new();
+        regs.x[0] = created;
+        regs.x[1] = name;
+        s_malloc_set_zone_name(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(created + MZ_NAME) }, name);
+
+        // malloc_zones variable cell -> pointer to [default, purgeable, created].
+        let array_cell = env.hle_variables["malloc_zones"];
+        let array = unsafe { crate::guest_read_u64(array_cell) };
+        assert_eq!(unsafe { crate::guest_read_u64(array) }, default_zone);
+        assert_eq!(unsafe { crate::guest_read_u64(array + 16) }, created);
+
+        // malloc_get_all_zones reports the same array.
+        let addresses = guest_malloc(8).to_bits();
+        let count = guest_malloc(4).to_bits();
+        let mut regs = Regs::new();
+        regs.x[2] = addresses;
+        regs.x[3] = count;
+        s_malloc_get_all_zones(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(unsafe { crate::guest_read_u64(addresses) }, array);
+        assert_eq!(unsafe { crate::guest_read_u32(count) }, 3);
+
+        // malloc_zone_statistics writes the four documented words.
+        let stats = guest_malloc(32).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = created;
+        regs.x[1] = stats;
+        s_malloc_zone_statistics(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(stats + 8) }, heap_bytes());
+        assert_eq!(unsafe { crate::guest_read_u64(stats + 24) }, heap_bytes());
     }
 
     #[test]

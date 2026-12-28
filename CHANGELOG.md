@@ -1,3 +1,44 @@
+## Round 65 — Darwin malloc zone API (`_malloc_default_zone`)
+
+After the round-64 semaphore fix the YYDiskCache boot path completes
+(`dispatch_semaphore_wait` -> 0, `dispatch_semaphore_signal`), and BiliBili
+then stops at `Unimplemented symbol missing:_malloc_default_zone`.
+
+- The caller is the app's SQLite memory layer (`sub_10C721280..sub_10C7213AC`
+  in bili-universal): after `sysctlbyname("hw.ncpu")` reports >= 2 CPUs it
+  selects `malloc_default_zone()` (else `malloc_create_zone` +
+  `malloc_set_zone_name("Sqlite_Heap")`). SQLite calls
+  `malloc_zone_malloc/free/realloc` and reads `zone->size` directly through
+  the struct. OOMDetector, also linked into bili-universal, creates an
+  `OOMDetector` zone, installs `malloc_logger`, calls `malloc_get_all_zones` /
+  `malloc_zone_statistics`, and hooks `malloc_zones[1]->free`/`realloc`.
+- **Implementation** (`crates/i2d64-hle/src/libc.rs`): a synthesized 64-bit
+  `malloc_zone_t` (0xc8 bytes) whose slots (`size`, `malloc`, `calloc`,
+  `valloc`, `free`, `realloc`, `destroy`, `batch_malloc`, `batch_free`,
+  `memalign`, `free_definite_size`, `pressure_relief`, `claimed_address`,
+  `try_free_default`) point at private HLE host stubs (`i2d64_malloc_zone_*`)
+  sharing the exported-function handlers. Implemented `malloc_default_zone`,
+  `malloc_create_zone`, `malloc_set_zone_name`, `malloc_get_zone_name`,
+  `malloc_destroy_zone`, `malloc_zone_malloc/calloc/valloc/realloc/free/
+  memalign/size/destroy/batch_malloc/batch_free/free_definite_size/
+  pressure_relief/claimed_address/try_free_default`, `malloc_zone_statistics`
+  (allocation count + live bytes), `malloc_get_all_zones` (returns the
+  emulator zone-array), `malloc_printf`, `malloc_zone_from_ptr`, and
+  `NSZoneFromPointer` (returns the default zone). The zone list starts with
+  `[DefaultMallocZone, DefaultPurgeableMallocZone]` and grows when apps call
+  `malloc_create_zone`. `malloc_zones` (pointer to the array) and
+  `malloc_logger` (writable function-pointer cell, never invoked by the
+  emulated allocator) are registered as HLE data variables. Zones are built
+  lazily on the first zone call because their function slots are host stubs
+  and the trampoline pool is mapped later, while the first image loads.
+- **Unit tests** in `heap_stats_tests`: the synthesized struct's slots are
+  called through `call_guest_function` with the Darwin ABI
+  (`zone->malloc(zone, 48)`, `zone->size(zone, ptr)`, `zone->free(zone, ptr)`),
+  and a created zone shows up in the `malloc_zones` variable,
+  `malloc_get_all_zones` and `malloc_zone_statistics`.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and a rustfmt check of the new code.
+
 ## Round 64 — main-thread GCD waits drain queued blocks; blocked-wait breadcrumbs
 
 BiliBili 8.89.0 with the BiliBiliMD tweaks stopped hitting unimplemented Swift
