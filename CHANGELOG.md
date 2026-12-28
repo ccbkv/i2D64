@@ -23,6 +23,10 @@ the other fields feed free-space checks.
   `f_fstypename` "apfs", MNT_LOCAL and the block counts; an unmapped fd
   returns -1/EBADF; `statfs` on a host path succeeds; `getmntinfo` returns
   one entry with the same volume.
+- Fixed the `f_mntfromname` initializer of that first version: the byte
+  literal was 14 characters while the slice was 15 (`copy_from_slice`
+  panic reported by the test run); the string now carries its NUL
+  terminator explicitly.
 - Verified with `cargo check -p i2d64-hle --tests --target
   x86_64-unknown-linux-gnu --offline` and rustfmt on the new code.
 

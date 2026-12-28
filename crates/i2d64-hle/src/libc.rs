@@ -7100,7 +7100,7 @@ fn darwin_statfs_bytes() -> [u8; DARWIN_STATFS_SIZE as usize] {
     put32(&mut buf, 64, 0x1000); // f_flags: MNT_LOCAL
     buf[72..77].copy_from_slice(b"apfs\0"); // f_fstypename
     buf[88..90].copy_from_slice(b"/\0"); // f_mntonname
-    buf[1112..1127].copy_from_slice(b"/dev/disk0s1s1"); // f_mntfromname
+    buf[1112..1127].copy_from_slice(b"/dev/disk0s1s1\0"); // f_mntfromname
     buf
 }
 
