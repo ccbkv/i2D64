@@ -569,14 +569,16 @@ pub fn s_dispatch_async_f(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_dispatch_after(env: &mut Environment, regs: &mut Regs) {
-    let queue = regs.arg_int(0);
+    // `dispatch_after(when, queue, block)`: the queue is x1, the block x2.
+    let queue = regs.arg_int(1);
     let task = queued_block(env, regs.arg_int(2));
     queue_task(env, queue, task);
     regs.set_ret_int(0);
 }
 
 pub fn s_dispatch_after_f(env: &mut Environment, regs: &mut Regs) {
-    let queue = regs.arg_int(0);
+    // `dispatch_after_f(when, queue, context, work)`: queue is x1.
+    let queue = regs.arg_int(1);
     let ctx = regs.arg_int(2);
     let func = regs.arg_int(3);
     let task = QueuedBlock {
@@ -826,7 +828,12 @@ fn s_sem_getvalue(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_dispatch_semaphore_create(env: &mut Environment, regs: &mut Regs) {
-    let value = regs.arg_int(1) as i64;
+    // `dispatch_semaphore_create(long value)`: the count is the only argument
+    // and arrives in x0. (Reading x1 here once turned every created semaphore
+    // into a zero-count latch: YYDiskCache's dispatch_once block calls
+    // dispatch_semaphore_create(1) with x1 still zero, so its global-lock
+    // semaphore was created with count 0 and the next wait hung forever.)
+    let value = regs.arg_int(0) as i64;
     let s = crate::state(env).objc.alloc_object("OS_dispatch_semaphore");
     crate::state(env)
         .dispatch
@@ -8323,7 +8330,8 @@ mod semaphore_tests {
     fn dispatch_semaphore_wait_signal() {
         let mut env = env();
         let mut regs = Regs::new();
-        regs.x[1] = 1;
+        // `dispatch_semaphore_create(long value)` takes its count in x0.
+        regs.x[0] = 1;
         s_dispatch_semaphore_create(&mut env, &mut regs);
         let sem = regs.x[0];
         assert!(sem != 0);
@@ -8343,6 +8351,28 @@ mod semaphore_tests {
         regs.x[1] = 0;
         s_dispatch_semaphore_wait(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn dispatch_semaphore_create_takes_its_count_from_x0() {
+        let mut env = env();
+        let mut regs = Regs::new();
+        regs.x[0] = 2;
+        regs.x[1] = 0; // a zero in x1 must not matter
+        s_dispatch_semaphore_create(&mut env, &mut regs);
+        let sem = regs.x[0];
+        for _ in 0..2 {
+            let mut wait = Regs::new();
+            wait.x[0] = sem;
+            wait.x[1] = 0; // DISPATCH_TIME_NOW
+            s_dispatch_semaphore_wait(&mut env, &mut wait);
+            assert_eq!(wait.x[0], 0, "the two initial counts are acquirable");
+        }
+        let mut wait = Regs::new();
+        wait.x[0] = sem;
+        wait.x[1] = 0;
+        s_dispatch_semaphore_wait(&mut env, &mut wait);
+        assert_ne!(wait.x[0], 0, "the count is exhausted after two waits");
     }
 
     #[test]

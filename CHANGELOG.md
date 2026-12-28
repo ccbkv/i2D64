@@ -71,6 +71,19 @@ with no further HLE calls from any thread.
     a watchdog report shows whether any worker thread ever ran and what it did
     last, even if it is now spinning in guest code or blocked outside an
     instrumented wait.
+- **Root cause of the boot hang found**: `dispatch_semaphore_create(long value)`
+  takes its count in x0, but HLE read x1. Disassembling the local
+  bili-universal 8.89.0 binary at the stall pc (0x1561fbd5c in guest space =
+  `-[YYDiskCache initWithPath:inlineThreshold:]`, YYKit) shows the
+  `_YYDiskCacheInitGlobal` dispatch_once block calling
+  `dispatch_semaphore_create(1)` with x1 still zero - the HLE `dispatch_once`
+  invokes the block with a fresh register set - so the global-instance lock was
+  created with count 0 and the following `dispatch_semaphore_wait` in
+  `_YYDiskCacheGetGlobal` hung forever. The count is now read from x0; the
+  unit test that encoded the wrong ABI (`regs.x[1] = 1`) is fixed and a
+  regression test reads the count from x0. `dispatch_after`/`dispatch_after_f`
+  also read `when` (x0) as the queue instead of x1; corrected (the queue is not
+  used for routing yet, so this was harmless).
 - **Unit tests**: a queued block whose entry is the `dispatch_semaphore_signal`
   HLE stub is drained inside the wait and releases it; a pumped wait still
   honours its deadline.
