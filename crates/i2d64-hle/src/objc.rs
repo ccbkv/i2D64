@@ -154,6 +154,11 @@ pub struct ObjCState {
     pub imp_cache_gen: u64,
     /// Bumped on every method registration; drops the memo.
     pub method_gen: u64,
+    /// Hook installed with `objc_setHook_getClass` (0 = none). libobjc calls
+    /// it when `objc_getClass` does not find a name; Swift's runtime (and
+    /// wrappers around its hook) use it to resolve Swift classes by their
+    /// unmangled names.
+    pub get_class_hook: GuestUSize,
 }
 
 /// Strip Mach-O PAC / chained-fixup upper 16-bit tags while preserving
@@ -232,6 +237,7 @@ impl ObjCState {
             imp_cache: HashMap::new(),
             imp_cache_gen: 0,
             method_gen: 0,
+            get_class_hook: 0,
         }
     }
 
@@ -1486,8 +1492,57 @@ pub fn s_objc_getClass(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(0);
         return;
     }
+    // libobjc consults the `objc_setHook_getClass` hook when a name is not
+    // registered. Swift's runtime uses it to resolve Swift classes by their
+    // unmangled names. Only names the emulator has not already synthesized
+    // reach the hook (a NO answer falls back to ensure_class, which keeps
+    // auto-creating unknown classes), so the common lookup path is unchanged.
+    if !crate::state(env).objc.classes.contains_key(&name) {
+        let hook = crate::state(env).objc.get_class_hook;
+        if hook != 0 && ptr != 0 {
+            // Fresh out-cell for the Class* result; ensure_class caches the
+            // outcome, so each unknown name is resolved at most once.
+            let out = guest_malloc(8);
+            if !out.is_null() {
+                let out_bits = out.to_bits();
+                // SAFETY: fresh 8-byte out-cell.
+                unsafe { guest_write_u64(out_bits, 0) };
+                let stack_top = env.threads.current_stack_top();
+                let mut call = Regs::new();
+                call.x[0] = ptr;
+                call.x[1] = out_bits;
+                let _ = abi::call_guest_function(env, hook, &mut call, &[], stack_top);
+                if call.x[0] as u32 != 0 {
+                    // SAFETY: the hook wrote the Class* into the out-cell.
+                    let cls = unsafe { guest_read_u64(out_bits) };
+                    if cls != 0 {
+                        regs.set_ret_int(cls);
+                        return;
+                    }
+                }
+            }
+        }
+    }
     let cls = crate::state(env).objc.ensure_class(&name, Some("NSObject"));
     regs.set_ret_int(cls);
+}
+
+/// `void objc_setHook_getClass(objc_hook_getClass newValue,
+/// objc_hook_getClass *outOldValue)` — installs (and returns the previous)
+/// hook used by `objc_getClass` when a class name is not found. libobjc
+/// only exposes this on newer Darwin; the app's initializer checks the
+/// Mach-O file type and then installs a wrapper that validates the name and
+/// chains to the previous hook.
+pub fn s_objc_setHook_getClass(env: &mut Environment, regs: &mut Regs) {
+    let new_hook = regs.arg_int(0);
+    let out_old = regs.arg_int(1);
+    let old = crate::state(env).objc.get_class_hook;
+    if out_old != 0 {
+        // SAFETY: outOldValue is the caller's function-pointer slot.
+        unsafe { guest_write_u64(out_old, old) };
+    }
+    crate::state(env).objc.get_class_hook = new_hook;
+    regs.set_ret_int(0);
 }
 
 pub fn s_objc_getMetaClass(env: &mut Environment, regs: &mut Regs) {
@@ -3658,6 +3713,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("sel_getName", s_sel_getName),
         ("sel_isEqual", s_sel_isEqual),
         ("objc_getClass", s_objc_getClass),
+        ("objc_setHook_getClass", s_objc_setHook_getClass),
         ("objc_lookUpClass", s_objc_getClass),
         ("objc_getRequiredClass", s_objc_getClass),
         ("objc_getMetaClass", s_objc_getMetaClass),
@@ -4223,5 +4279,93 @@ mod notif_tests {
             "postNotificationName:object:",
         );
         assert_eq!(PINGED_B.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod get_class_hook_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static HOOK_NAME: AtomicU64 = AtomicU64::new(0);
+    static HOOK_CLASS: AtomicU64 = AtomicU64::new(0);
+    static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+
+    fn test_get_class_hook(_env: &mut Environment, regs: &mut Regs) {
+        HOOK_NAME.store(regs.x[0], Ordering::Relaxed);
+        HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+        let cls = HOOK_CLASS.load(Ordering::Relaxed);
+        if cls != 0 {
+            // SAFETY: x1 is the hook's Class* out slot.
+            unsafe { guest_write_u64(regs.x[1], cls) };
+            regs.set_ret_bool(true);
+        } else {
+            regs.set_ret_bool(false);
+        }
+    }
+
+    #[test]
+    fn objc_setHook_getClass_installs_and_resolves_swift_names() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("host pool");
+        env.set_hle_state(crate::State::new());
+        let index = env
+            .dyld
+            .register("test_get_class_hook", test_get_class_hook);
+        let hook = env.host_stub_for_index(index).expect("hook stub");
+
+        // Installing reports the previous hook (none) through outOldValue.
+        let out = guest_malloc(8).to_bits();
+        // SAFETY: fresh 8-byte out-cell.
+        unsafe { guest_write_u64(out, 0xdead_beef) };
+        let mut regs = Regs::new();
+        regs.x[0] = hook;
+        regs.x[1] = out;
+        s_objc_setHook_getClass(&mut env, &mut regs);
+        // SAFETY: the handler wrote the previous hook into the out-cell.
+        assert_eq!(unsafe { guest_read_u64(out) }, 0);
+
+        // A hook that resolves a Swift-style name to an already-built class.
+        let swift_class = crate::state(&mut env)
+            .objc
+            .ensure_class("BiliBiliSwiftClass", Some("NSObject"));
+        HOOK_CLASS.store(swift_class, Ordering::Relaxed);
+        HOOK_CALLS.store(0, Ordering::Relaxed);
+        let name = guest_strdup("BiliBili.SwiftClass");
+        let mut regs = Regs::new();
+        regs.x[0] = name;
+        s_objc_getClass(&mut env, &mut regs);
+        assert_eq!(regs.x[0], swift_class);
+        assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(HOOK_NAME.load(Ordering::Relaxed), name);
+        assert!(
+            !crate::state(&mut env)
+                .objc
+                .classes
+                .contains_key("BiliBili.SwiftClass"),
+            "a hook-resolved name must not be synthesized as a new class"
+        );
+
+        // A hook that answers NO leaves the auto-create fallback in place.
+        HOOK_CLASS.store(0, Ordering::Relaxed);
+        let other = guest_strdup("FallbackClass");
+        let mut regs = Regs::new();
+        regs.x[0] = other;
+        s_objc_getClass(&mut env, &mut regs);
+        assert_ne!(regs.x[0], 0, "unknown names still get a synthesized class");
+        assert!(crate::state(&mut env)
+            .objc
+            .classes
+            .contains_key("FallbackClass"));
+
+        // Installing again reports the previous hook.
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        regs.x[1] = out;
+        s_objc_setHook_getClass(&mut env, &mut regs);
+        // SAFETY: out-cell written by the handler.
+        assert_eq!(unsafe { guest_read_u64(out) }, hook);
+        assert_eq!(crate::state(&mut env).objc.get_class_hook, 0);
     }
 }

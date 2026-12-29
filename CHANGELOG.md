@@ -1,3 +1,32 @@
+## Round 70 — `objc_setHook_getClass`
+
+After the shared_mutex fix the app ran through a batch of C++/Swift static
+initializers and stopped at `missing:_objc_setHook_getClass` from
+`InitFunc_2331` (vmaddr `0x117022eb0`, guest `0x157022eb0`). That initializer
+checks the main image's Mach-O file type (`0x100000000 + 0xc` = MH_EXECUTE
+after slide) and installs a wrapper hook (`sub_117022EF4`) that validates the
+requested class-name bytes and chains to the previous hook via an
+`outOldValue` slot in `__DATA`. `bili-universal` imports only this one hook
+symbol (no `objc_setHook_getImageName`).
+
+- Implemented `objc_setHook_getClass`: the hook pointer is stored in
+  `ObjCState::get_class_hook` and the previous value is written through
+  `outOldValue` when non-null.
+- `s_objc_getClass` now consults the hook before synthesizing a class: for a
+  name not already in the emulator's class table it calls the hook with the
+  original name pointer and a fresh `Class *` out-cell (libobjc's ABI:
+  `BOOL (const char *name, Class *outClass)`). A YES answer with a non-null
+  Class is returned directly (so Swift runtime hooks can resolve Swift
+  classes by unmangled name); a NO answer falls through to the existing
+  `ensure_class` auto-create. Names already present in the table skip the
+  hook, and the hook runs at most once per unknown name.
+- Unit test `objc_setHook_getClass_installs_and_resolves_swift_names`: checks
+  the returned previous hook (NULL, then the installed stub), a hook-resolved
+  name (no synthetic class is created), the NO fallback, and chaining on a
+  second install.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt on the new code.
+
 ## Round 69 — libc++ `std::shared_mutex` (`__shared_mutex_base`)
 
 After the `getpwuid_r` fix the app reached a static initializer for a global

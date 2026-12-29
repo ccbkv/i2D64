@@ -22,6 +22,11 @@ clearly — nothing silently fakes success (unless the opt-in
   (`class_ro_t.baseProtocols`, plus inherited protocols from
   `protocol_t.protocols`). Classes created by the HLE layer have no
   metadata to inspect and answer `YES` to `conformsToProtocol:`.
+- `objc_setHook_getClass` is honored: the installed hook is consulted for a
+  class name the emulator does not know before the synthetic-class fallback
+  (Swift runtime hooks use it to resolve Swift classes by unmangled name).
+  A NO answer still yields a synthesized class, unlike stock libobjc which
+  returns nil.
 - Availability checks (`_availability_version_check` and the compiler-rt
   builtins around it) answer from the emulated version in
   `Settings::ios_version`; the OS build string stays a fixed placeholder.
