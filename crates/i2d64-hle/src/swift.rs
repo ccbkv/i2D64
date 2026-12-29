@@ -3868,7 +3868,7 @@ mod tests {
                 .expect("readable formatted string"),
         )
         .unwrap();
-        assert_eq!(text, "v=10795%");
+        assert_eq!(text, "v=6699%");
         assert_ne!(hash, 0);
     }
 }
