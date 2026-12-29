@@ -2434,31 +2434,58 @@ fn swift_first_cvararg(env: &Environment, args: GuestUSize) -> Option<u64> {
 pub fn s_swift_string_format(env: &mut Environment, regs: &mut Regs) {
     let format = swift_string_contents(env, regs.x[0], regs.x[1]).unwrap_or_default();
     let args = regs.x[2];
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut i = 0usize;
     while i < format.len() {
         let byte = format[i];
         if byte != b'%' {
-            out.push(char::from(byte));
+            out.push(byte);
             i += 1;
             continue;
         }
         if i + 1 < format.len() && format[i + 1] == b'%' {
-            out.push('%');
+            out.push(b'%');
             i += 2;
             continue;
         }
         let start = i;
+        // Skip the '%'.
         i += 1;
-        while i < format.len() && !format[i].is_ascii_alphabetic() {
+        // Flags.
+        while i < format.len() && matches!(format[i], b'-' | b'+' | b' ' | b'#' | b'0' | b'\'') {
             i += 1;
         }
+        // Width (including `*`).
+        if i < format.len() && format[i] == b'*' {
+            i += 1;
+        }
+        while i < format.len() && format[i].is_ascii_digit() {
+            i += 1;
+        }
+        // Precision.
+        if i < format.len() && format[i] == b'.' {
+            i += 1;
+            if i < format.len() && format[i] == b'*' {
+                i += 1;
+            }
+            while i < format.len() && format[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        // Length modifiers: hh, h, ll, l, j, z, t, L, q.
+        if i < format.len() && matches!(format[i], b'h' | b'l' | b'j' | b'z' | b't' | b'L' | b'q') {
+            let first = format[i];
+            i += 1;
+            if (first == b'h' || first == b'l') && i < format.len() && format[i] == first {
+                i += 1;
+            }
+        }
         if i >= format.len() {
-            out.push_str(&String::from_utf8_lossy(&format[start..]));
+            out.extend_from_slice(&format[start..]);
             break;
         }
         let conv = format[i];
-        let spec = String::from_utf8_lossy(&format[start..=i]).into_owned();
+        let spec = format[start..=i].to_vec();
         i += 1;
         match conv {
             b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'c' => {
@@ -2471,12 +2498,12 @@ pub fn s_swift_string_format(env: &mut Environment, regs: &mut Regs) {
                     b'd' | b'i' => format!("{}", value as i64),
                     _ => format!("{value}"),
                 };
-                out.push_str(&piece);
+                out.extend_from_slice(piece.as_bytes());
             }
-            _ => out.push_str(&spec),
+            _ => out.extend_from_slice(&spec),
         }
     }
-    let words = swift_string_words(out.as_bytes()).unwrap_or_else(swift_empty_string_words);
+    let words = swift_string_words(&out).unwrap_or_else(swift_empty_string_words);
     regs.x[0] = words[0];
     regs.x[1] = words[1];
 }
@@ -3828,6 +3855,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text, "1a2b");
+
+        // A plain conversion plus a literal percent.
+        let format = swift_string_words(b"v=%d%%").unwrap();
+        let mut regs = Regs::new();
+        regs.x[0] = format[0];
+        regs.x[1] = format[1];
+        regs.x[2] = args;
+        s_swift_string_format(&mut env, &mut regs);
+        let text = String::from_utf8(
+            swift_string_contents(&mut env, regs.x[0], regs.x[1])
+                .expect("readable formatted string"),
+        )
+        .unwrap();
+        assert_eq!(text, "v=10795%");
         assert_ne!(hash, 0);
     }
 }
