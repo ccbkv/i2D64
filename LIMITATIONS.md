@@ -118,6 +118,14 @@ clearly — nothing silently fakes success (unless the opt-in
   calls are already in the recent-call list), showing that a worker exists and
   what it last did even when it is spinning in guest code or blocked outside
   an instrumented wait.
+- libc++'s `std::shared_mutex` / `std::shared_timed_mutex`
+  (`std::__1::__shared_mutex_base`) are backed by the same host rwlock state
+  as `pthread_rwlock_t`, keyed by the guest object address; the constructor
+  resets stale state for that address. The class is non-virtual and every
+  operation is an exported method, so no libc++ inline code inspects the
+  object's internal mutex/condition_variable/state-word layout. Blocking
+  writer/reader acquisition is recorded under the generic
+  `pthread_rwlock_lock` breadcrumb label.
 
 ## Swift
 

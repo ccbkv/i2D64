@@ -507,6 +507,76 @@ fn cpp_timedwait(env: &mut Environment, regs: &mut Regs) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// `std::__1::__shared_mutex_base` — libc++'s `std::shared_mutex` /
+// `std::shared_timed_mutex` base class. libc++ builds it from a
+// `std::mutex`, two `std::condition_variable`s and an unsigned state word,
+// but every operation the guest can perform on it is one of the exported
+// methods below (the class is non-virtual, so no inline code inspects its
+// fields). The emulator therefore backs it with the same host rwlock used
+// for `pthread_rwlock_t`, keyed by the guest object address. The
+// constructor resets that entry so a static object's zero-filled memory or
+// a reused stack slot can never start out locked.
+// ---------------------------------------------------------------------------
+
+fn shared_mutex_construct(env: &mut Environment, regs: &mut Regs) {
+    let address = regs.x[0];
+    if address != 0 {
+        native(env).rwlocks.remove(&address);
+        rwlock(env, address);
+    }
+    // A C++ constructor is void, but x0 holding `this` is the least
+    // surprising value for callers that keep it.
+    regs.set_ret_int(address);
+}
+
+fn shared_mutex_destroy(env: &mut Environment, regs: &mut Regs) {
+    native(env).rwlocks.remove(&regs.x[0]);
+    result(regs, 0);
+}
+
+fn shared_mutex_lock(env: &mut Environment, regs: &mut Regs) {
+    rwlock_block(
+        env,
+        regs,
+        libc::pthread_rwlock_wrlock,
+        libc::pthread_rwlock_trywrlock,
+    );
+}
+
+fn shared_mutex_try_lock(env: &mut Environment, regs: &mut Regs) {
+    let lock = rwlock(env, regs.x[0]);
+    let acquired = unsafe { libc::pthread_rwlock_trywrlock(lock.0.get()) } == 0;
+    regs.set_ret_bool(acquired);
+}
+
+fn shared_mutex_unlock(env: &mut Environment, regs: &mut Regs) {
+    let lock = rwlock(env, regs.x[0]);
+    let code = unsafe { libc::pthread_rwlock_unlock(lock.0.get()) };
+    result(regs, code);
+}
+
+fn shared_mutex_lock_shared(env: &mut Environment, regs: &mut Regs) {
+    rwlock_block(
+        env,
+        regs,
+        libc::pthread_rwlock_rdlock,
+        libc::pthread_rwlock_tryrdlock,
+    );
+}
+
+fn shared_mutex_try_lock_shared(env: &mut Environment, regs: &mut Regs) {
+    let lock = rwlock(env, regs.x[0]);
+    let acquired = unsafe { libc::pthread_rwlock_tryrdlock(lock.0.get()) } == 0;
+    regs.set_ret_bool(acquired);
+}
+
+fn shared_mutex_unlock_shared(env: &mut Environment, regs: &mut Regs) {
+    let lock = rwlock(env, regs.x[0]);
+    let code = unsafe { libc::pthread_rwlock_unlock(lock.0.get()) };
+    result(regs, code);
+}
+
 pub(crate) fn register(table: &mut Vec<(&'static str, HostFn)>) {
     let hooks: &[(&'static str, HostFn)] = &[
         ("pthread_join", join),
@@ -547,6 +617,43 @@ pub(crate) fn register(table: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt3__118condition_variable10notify_allEv", cond_broadcast),
         ("_ZNSt3__118condition_variableD1Ev", cond_destroy),
         ("_ZNSt3__118condition_variableD2Ev", cond_destroy),
+        (
+            "_ZNSt3__119__shared_mutex_baseC1Ev",
+            shared_mutex_construct,
+        ),
+        (
+            "_ZNSt3__119__shared_mutex_baseC2Ev",
+            shared_mutex_construct,
+        ),
+        (
+            "_ZNSt3__119__shared_mutex_baseD1Ev",
+            shared_mutex_destroy,
+        ),
+        (
+            "_ZNSt3__119__shared_mutex_baseD2Ev",
+            shared_mutex_destroy,
+        ),
+        ("_ZNSt3__119__shared_mutex_base4lockEv", shared_mutex_lock),
+        (
+            "_ZNSt3__119__shared_mutex_base6unlockEv",
+            shared_mutex_unlock,
+        ),
+        (
+            "_ZNSt3__119__shared_mutex_base8try_lockEv",
+            shared_mutex_try_lock,
+        ),
+        (
+            "_ZNSt3__119__shared_mutex_base11lock_sharedEv",
+            shared_mutex_lock_shared,
+        ),
+        (
+            "_ZNSt3__119__shared_mutex_base13unlock_sharedEv",
+            shared_mutex_unlock_shared,
+        ),
+        (
+            "_ZNSt3__119__shared_mutex_base15try_lock_sharedEv",
+            shared_mutex_try_lock_shared,
+        ),
     ];
     for &(name, hook) in hooks {
         if let Some((_, handler)) = table.iter_mut().find(|(symbol, _)| *symbol == name) {
@@ -554,5 +661,73 @@ pub(crate) fn register(table: &mut Vec<(&'static str, HostFn)>) {
         } else {
             table.push((name, hook));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        env
+    }
+
+    #[test]
+    fn std_shared_mutex_behaves_like_a_readers_writer_lock() {
+        let mut env = env();
+        let object = i2d64_core::memory::guest_malloc(128).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        shared_mutex_construct(&mut env, &mut regs);
+
+        // Exclusive try-lock succeeds on a fresh object.
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        shared_mutex_try_lock(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        shared_mutex_unlock(&mut env, &mut regs);
+
+        // Two readers can coexist; a writer is rejected while they hold it.
+        for _ in 0..2 {
+            let mut regs = Regs::new();
+            regs.x[0] = object;
+            shared_mutex_lock_shared(&mut env, &mut regs);
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        shared_mutex_try_lock(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0, "reader-held lock rejects a writer");
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        shared_mutex_try_lock_shared(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1, "another reader is allowed");
+        for _ in 0..3 {
+            let mut regs = Regs::new();
+            regs.x[0] = object;
+            shared_mutex_unlock_shared(&mut env, &mut regs);
+        }
+
+        // Blocking writer entry point followed by a second acquire attempt.
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        shared_mutex_lock(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        shared_mutex_try_lock_shared(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0, "writer-held lock rejects readers");
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        shared_mutex_unlock(&mut env, &mut regs);
+
+        // Destroy drops the table entry.
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        shared_mutex_destroy(&mut env, &mut regs);
+        assert!(!native(&mut env).rwlocks.contains_key(&object));
     }
 }

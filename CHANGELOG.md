@@ -1,3 +1,27 @@
+## Round 69 — libc++ `std::shared_mutex` (`__shared_mutex_base`)
+
+After the `getpwuid_r` fix the app reached a static initializer for a global
+`std::shared_mutex` (`__shared_mutex_base` at vmaddr `0x120d51e08`, registered
+with `__cxa_atexit`), stopping at `missing:__ZNSt3__119__shared_mutex_baseC1Ev`.
+The same static-init block also calls `lock`/`unlock` (and other code calls
+`lock_shared`/`unlock_shared`), so the whole method set is needed.
+
+- Implemented `__shared_mutex_base` in `crates/i2d64-hle/src/pthread_native.rs`
+  on top of the existing `Pthreads::rwlocks` host `pthread_rwlock_t` table,
+  keyed by the guest object address: C1/C2 constructor (resets any stale
+  entry for that address then creates the host rwlock), D1/D2 destroy,
+  `lock`/`unlock` as writer lock/unlock, `lock_shared`/`unlock_shared` as
+  reader lock/unlock, and `try_lock`/`try_lock_shared` returning a C++ bool
+  (`set_ret_bool`) instead of a pthread error code. libc++'s
+  `__shared_mutex_base` is non-virtual and every operation on it is one of
+  these exported methods, so no guest code reads its internal
+  mutex/condition_variable/state layout.
+- Unit test `std_shared_mutex_behaves_like_a_readers_writer_lock`: fresh
+  try-lock succeeds, two shared locks coexist and reject a writer, a writer
+  rejects readers, and destroy drops the table entry.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt on the new code.
+
 ## Round 68 — getpwuid_r (`_getpwuid_r`)
 
 After the CF allocator fix, the next stop was a C++ static initializer in a
