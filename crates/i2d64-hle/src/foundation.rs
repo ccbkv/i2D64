@@ -2332,6 +2332,59 @@ pub fn s_CFRelease(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+/// `CFAllocatorRef CFAllocatorGetDefault(void)`.
+///
+/// The emulated CoreFoundation containers never route their storage through a
+/// caller-supplied allocator (every HLE CF constructor ignores its allocator
+/// argument), and `kCFAllocatorDefault` itself is the NULL constant, which
+/// the HLE exposes as a zero cell. Returning NULL therefore behaves like the
+/// Darwin default allocator for every caller seen in the app (it is passed
+/// straight into `CFDictionaryCreateMutable`/`CFStringCreate*` and compared
+/// against `kCFAllocatorDefault`).
+pub fn s_CFAllocatorGetDefault(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+/// `CFAllocatorRef CFAllocatorCreate(CFAllocatorRef alloc, CFAllocatorContext *ctx)`.
+///
+/// Custom allocator callbacks are never invoked by the HLE, so return NULL
+/// (`kCFAllocatorDefault`). The CoreText font-loading path in bili-universal
+/// creates one only to hand it to `CFDataCreateWithBytesNoCopy` as the
+/// bytes-deallocator and guards `CFRelease(allocator)` with a NULL check, so
+/// NULL is a safe answer there too.
+pub fn s_CFAllocatorCreate(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+/// `void CFDictionaryApplyFunction(CFDictionaryRef d, CFDictionaryApplierFunction fn, void *info)`.
+///
+/// Walks the HLE dictionary's key/value pairs and calls the guest applier
+/// with a CFStringRef for each key. YYKVStorage's `_dbClose` uses this to
+/// finalize every cached `sqlite3_stmt` (the applier ignores the key and
+/// finalizes the value pointer).
+pub fn s_CFDictionaryApplyFunction(env: &mut Environment, regs: &mut Regs) {
+    let dict = regs.arg_int(0);
+    let applier = regs.arg_int(1);
+    let context = regs.arg_int(2);
+    if applier == 0 {
+        return;
+    }
+    let entries: Vec<(String, GuestUSize)> = match crate::state(env).objc.objects.get(&dict) {
+        Some(o) => o.dict_val.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        None => return,
+    };
+    for (key, value) in entries {
+        let key_obj = crate::state(env).objc.alloc_nsstring(&key);
+        let stack_top = env.threads.current_stack_top();
+        let mut call = Regs::new();
+        call.x[0] = key_obj;
+        call.x[1] = value;
+        call.x[2] = context;
+        let _ = i2d64_core::abi::call_guest_function(env, applier, &mut call, &[], stack_top);
+    }
+    regs.set_ret_int(0);
+}
+
 pub fn s_CFRunLoopGetMain(env: &mut Environment, regs: &mut Regs) {
     let rl = crate::state(env).foundation.main_run_loop;
     regs.set_ret_int(rl);
@@ -4014,6 +4067,8 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("NSHomeDirectory", s_NSHomeDirectory),
         ("NSTemporaryDirectory", s_NSTemporaryDirectory),
         ("CFAbsoluteTimeGetCurrent", s_CFAbsoluteTimeGetCurrent),
+        ("CFAllocatorGetDefault", s_CFAllocatorGetDefault),
+        ("CFAllocatorCreate", s_CFAllocatorCreate),
         ("CFStringCreateWithCString", s_CFStringCreateWithCString),
         (
             "CFStringCreateWithCStringNoCopy",
@@ -4109,6 +4164,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFDictionaryCreateMutable", s_CFDictionaryCreateMutable),
         ("CFDictionaryCreateMutableCopy", s_CFDictionaryCreateMutable),
         ("CFDictionaryCreate", s_CFDictionaryCreate),
+        ("CFDictionaryApplyFunction", s_CFDictionaryApplyFunction),
         // The guest network stack has no system proxy configuration.
         (
             "CFNetworkCopySystemProxySettings",
@@ -4301,6 +4357,24 @@ pub fn init(env: &mut Environment) {
     env.register_hle_variable("_kCFAllocatorSystemDefault", k_null_cell);
     env.register_hle_variable("_kCFAllocatorMalloc", k_null_cell);
     env.register_hle_variable("_kCFAllocatorNull", k_null_cell);
+    // CF container callback tables: callers load the symbol's address and
+    // copy the whole 48-byte struct (`ldp q0, q1, [x8]`). The HLE containers
+    // ignore the callbacks, but the loaded data must be a zeroed table, not
+    // the host-stub code page an unregistered data symbol resolves to.
+    for name in [
+        "_kCFTypeDictionaryKeyCallBacks",
+        "_kCFTypeDictionaryValueCallBacks",
+        "_kCFCopyStringDictionaryKeyCallBacks",
+        "_kCFTypeArrayCallBacks",
+        "_kCFTypeSetCallBacks",
+    ] {
+        let table = guest_malloc(64).to_bits();
+        if table != 0 {
+            // SAFETY: fresh 64-byte guest allocation.
+            unsafe { crate::guest_write(table, &[0u8; 64]) };
+            env.register_hle_variable(name, table);
+        }
+    }
     env.register_hle_variable("_kCFRunLoopDefaultMode", k_mode_cell);
     env.register_hle_variable("_kCFRunLoopCommonModes", k_mode_cell);
     env.register_hle_variable("_NSDefaultRunLoopMode", k_mode_cell);
@@ -6600,6 +6674,19 @@ mod nsjson_tests {
 mod nsdict_semantics_tests {
     use super::*;
     use i2d64_core::settings::Settings;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static APPLIED_KEY: AtomicU64 = AtomicU64::new(0);
+    static APPLIED_VALUE: AtomicU64 = AtomicU64::new(0);
+    static APPLIED_CONTEXT: AtomicU64 = AtomicU64::new(0);
+    static APPLIED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_cf_applier(_env: &mut Environment, regs: &mut Regs) {
+        APPLIED_KEY.store(regs.x[0], Ordering::Relaxed);
+        APPLIED_VALUE.store(regs.x[1], Ordering::Relaxed);
+        APPLIED_CONTEXT.store(regs.x[2], Ordering::Relaxed);
+        APPLIED_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
 
     /// Equal numbers must intern to one object and agree as dictionary
     /// keys (`@5` and `@5.0` are `isEqual:` on real iOS).
@@ -6692,6 +6779,53 @@ mod nsdict_semantics_tests {
             .map(|o| o.array_val.clone())
             .unwrap_or_default();
         assert_eq!(keys, vec![key]);
+    }
+
+    /// YYKVStorage's `_dbClose` walks its statement cache with
+    /// `CFDictionaryApplyFunction`, and `-[YYKVStorage _dbOpen]` starts from
+    /// `CFAllocatorGetDefault()`. Both must resolve (the allocator entry points
+    /// answer NULL = kCFAllocatorDefault, the HLE containers ignore it) and
+    /// the applier must see the key/value/info registers.
+    #[test]
+    fn cf_allocator_defaults_and_dictionary_apply_function() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("host pool");
+        let idx = env.dyld.register("test_cf_applier", test_cf_applier);
+        let applier = env.host_stub_for_index(idx).expect("applier stub");
+
+        let mut regs = Regs::new();
+        s_CFAllocatorGetDefault(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0, "default allocator is kCFAllocatorDefault");
+        let mut regs = Regs::new();
+        s_CFAllocatorCreate(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0, "custom allocator callbacks are not invoked");
+
+        let d = crate::state(&mut env)
+            .objc
+            .alloc_object("NSMutableDictionary");
+        let val = 0x1234_5678u64;
+        let key = crate::state(&mut env).objc.alloc_nsstring("stmt");
+        let mut regs = Regs::new();
+        regs.x[0] = d;
+        regs.x[1] = key;
+        regs.x[2] = val;
+        s_CFDictionarySetValue(&mut env, &mut regs);
+
+        APPLIED_CALLS.store(0, Ordering::Relaxed);
+        let mut regs = Regs::new();
+        regs.x[0] = d;
+        regs.x[1] = applier;
+        regs.x[2] = 0xdead_beef;
+        s_CFDictionaryApplyFunction(&mut env, &mut regs);
+        assert_eq!(APPLIED_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(APPLIED_VALUE.load(Ordering::Relaxed), val);
+        assert_eq!(APPLIED_CONTEXT.load(Ordering::Relaxed), 0xdead_beef);
+        let key_obj = APPLIED_KEY.load(Ordering::Relaxed);
+        assert_eq!(
+            crate::state(&mut env).objc.read_nsstring(key_obj).as_deref(),
+            Some("stmt"),
+            "the applier receives a CFStringRef for the key"
+        );
     }
 }
 

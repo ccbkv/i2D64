@@ -1,3 +1,35 @@
+## Round 67 — CFAllocatorGetDefault/Create + CFDictionaryApplyFunction
+
+After the statfs fix the app moved on into YYKit's `-[YYKVStorage _dbOpen]`
+(reached from `-[YYDiskCache initWithPath:inlineThreshold:]`), which calls
+`CFAllocatorGetDefault()` before `CFDictionaryCreateMutable(...)` to build its
+sqlite statement cache, and stopped at `missing:_CFAllocatorGetDefault`.
+
+- Implemented `CFAllocatorGetDefault` and `CFAllocatorCreate` in
+  `crates/i2d64-hle/src/foundation.rs`: both return NULL
+  (`kCFAllocatorDefault`). The HLE CF constructors never route storage
+  through an allocator, and the one `CFAllocatorCreate` caller in
+  bili-universal (the CoreText font path `sub_10C1B70CC`) only passes the
+  new allocator to `CFDataCreateWithBytesNoCopy` as a bytes-deallocator and
+  guards its `CFRelease` with a NULL check, so NULL is a safe answer.
+- Implemented `CFDictionaryApplyFunction`: walks the HLE dictionary and calls
+  the guest applier with a fresh CFString (NSString) key, the value pointer
+  and the info pointer in x0/x1/x2. YYKVStorage's `_dbClose` uses it to
+  finalize every cached `sqlite3_stmt`.
+- Registered the CF container callback tables imported by bili-universal
+  (`_kCFTypeDictionaryKeyCallBacks`, `_kCFTypeDictionaryValueCallBacks`,
+  `_kCFCopyStringDictionaryKeyCallBacks`, `_kCFTypeArrayCallBacks`,
+  `_kCFTypeSetCallBacks`) as zeroed guest tables: `_dbOpen` copies a whole
+  48-byte table with `ldp q0, q1, [x8]`, and an unregistered data symbol
+  would have resolved to a missing-symbol host-stub page instead of table
+  memory (the HLE containers ignore the callbacks themselves).
+- Unit test `cf_allocator_defaults_and_dictionary_apply_function`: the two
+  allocator entry points return 0, and an applier registered as a host stub
+  receives the stored value and the info pointer when
+  `CFDictionaryApplyFunction` walks a dictionary.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt on the new code.
+
 ## Round 66 — statfs/fstatfs/getmntinfo (`_fstatfs`)
 
 After the malloc-zone fix BiliBili's SQLite layer progressed into

@@ -46,6 +46,13 @@ clearly — nothing silently fakes success (unless the opt-in
   always report one local APFS volume (4 KiB blocks, 64 GiB total with 32 GiB
   free, mount point "/", `f_owner` = the emulated uid 501) for the sandbox;
   no real host mount information is exposed.
+- CoreFoundation allocators are advisory only:
+  `CFAllocatorGetDefault`/`CFAllocatorCreate` return NULL
+  (`kCFAllocatorDefault`) and custom allocator callbacks are never invoked.
+  The CF container callback tables (`kCFTypeDictionaryKeyCallBacks`, ...) are
+  zeroed tables, and HLE containers use their own object model, so
+  app-provided retain/release/equal/hash callbacks in
+  `CFDictionaryCreateMutable` and friends are ignored.
 - `pthread` functions are not yet registered (the pthread module
   lands with threading support). Guest code calling them hits the
   unimplemented path.
