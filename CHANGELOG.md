@@ -1,3 +1,27 @@
+## Round 68 — getpwuid_r (`_getpwuid_r`)
+
+After the CF allocator fix, the next stop was a C++ static initializer in a
+statically linked library (nearest symbol misleading again): it calls
+`getpwuid_r(geteuid(), &pw, buf, 0x400, &result)` and uses `pw.pw_name`
+(falling back to a `snprintf` of the uid when the lookup fails).
+
+- Implemented `getpwuid_r` in `crates/i2d64-hle/src/libc.rs`: fills the
+  caller's 72-byte Darwin `struct passwd` (name, passwd, uid, gid, change,
+  class, gecos, dir, shell, expire; Darwin has no `pw_fields` member) for the
+  emulated "mobile" account, lays the strings (name, password, class, gecos,
+  home = sandbox root, shell `/bin/sh`) out back to back in the caller's
+  buffer and stores the pointer in `*result`. Unknown uid returns 0 with
+  `*result = NULL`; a too-small string buffer reports ERANGE.
+- Fixed the same account path for `getpwuid`/`getpwnam`: the uid comparison
+  used the *host* `libc::getuid()` instead of the emulated uid, so
+  `getpwuid(geteuid())` could never match; the shared `DarwinPasswd` record
+  and the comparison now use `GUEST_UID`/`GUEST_GID` (501), consistent with
+  `getuid`/`geteuid`/`getgid`/`getegid`.
+- Unit test `passwd_tests`: verifies every `struct passwd` field and string
+  pointer, the unknown-uid NULL result, and the ERANGE path.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt on the new code.
+
 ## Round 67 — CFAllocatorGetDefault/Create + CFDictionaryApplyFunction
 
 After the statfs fix the app moved on into YYKit's `-[YYKVStorage _dbOpen]`

@@ -8101,8 +8101,8 @@ fn guest_passwd(env: &mut Environment) -> GuestUSize {
         let passwd = Box::new(DarwinPasswd {
             name: c"mobile".as_ptr() as u64,
             password: c"*".as_ptr() as u64,
-            uid: unsafe { libc::getuid() },
-            gid: unsafe { libc::getgid() },
+            uid: GUEST_UID,
+            gid: GUEST_GID,
             change: 0,
             class: c"".as_ptr() as u64,
             gecos: c"Mobile User".as_ptr() as u64,
@@ -8118,12 +8118,83 @@ fn guest_passwd(env: &mut Environment) -> GuestUSize {
 
 fn s_getpwuid(env: &mut Environment, regs: &mut Regs) {
     let uid = regs.arg_u32(0);
-    let result = if uid == unsafe { libc::getuid() } {
+    let result = if uid == GUEST_UID {
         guest_passwd(env)
     } else {
         0
     };
     regs.set_ret_int(result);
+}
+
+/// `int getpwuid_r(uid_t uid, struct passwd *pwbuf, char *buf, size_t buflen,
+/// struct passwd **result)`. Fills the caller's 72-byte Darwin `struct
+/// passwd` and strings buffer instead of returning libc's static record (the
+/// `getpwuid` path). Used by C++ static initializers (e.g. `std::filesystem`
+/// user-directory helpers linked into bili-universal) that call
+/// `getpwuid_r(geteuid(), ...)`.
+fn s_getpwuid_r(env: &mut Environment, regs: &mut Regs) {
+    let uid = regs.arg_u32(0);
+    let pwbuf = regs.arg_int(1);
+    let buf = regs.arg_int(2);
+    let buflen = regs.arg_int(3);
+    let result = regs.arg_int(4);
+    if result == 0 {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    if uid != GUEST_UID {
+        // Unknown uid: success with a NULL result pointer.
+        unsafe { crate::guest_write_u64(result, 0) };
+        regs.set_ret_i32(0);
+        return;
+    }
+    if pwbuf == 0 || buf == 0 {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    let home = env.sandbox_root.to_string_lossy().into_owned();
+    let fields: [&str; 6] = ["mobile", "*", "", "Mobile User", home.as_str(), "/bin/sh"];
+    let mut total: GuestUSize = 0;
+    for field in fields {
+        total = total.saturating_add(field.len() as GuestUSize + 1);
+    }
+    if buflen < total {
+        regs.set_ret_i32(DERANGE);
+        return;
+    }
+    // Darwin 64-bit struct passwd: pw_name, pw_passwd, pw_uid, pw_gid,
+    // pw_change, pw_class, pw_gecos, pw_dir, pw_shell, pw_expire (72 bytes;
+    // there is no pw_fields member on Darwin).
+    const PASSWD_BYTES: GuestUSize = 72;
+    let mut record = [0u8; PASSWD_BYTES as usize];
+    let mut ptrs = [0u64; 6];
+    let mut off: GuestUSize = 0;
+    for (index, field) in fields.iter().enumerate() {
+        let bytes = field.as_bytes();
+        // SAFETY: `total` was checked against `buflen`, so every byte below
+        // lies inside the caller's string buffer.
+        unsafe {
+            crate::guest_write(buf + off, bytes);
+            crate::guest_write(buf + off + bytes.len() as GuestUSize, &[0]);
+        }
+        ptrs[index] = buf + off;
+        off += bytes.len() as GuestUSize + 1;
+    }
+    record[0..8].copy_from_slice(&ptrs[0].to_le_bytes()); // pw_name
+    record[8..16].copy_from_slice(&ptrs[1].to_le_bytes()); // pw_passwd
+    record[16..20].copy_from_slice(&GUEST_UID.to_le_bytes()); // pw_uid
+    record[20..24].copy_from_slice(&GUEST_GID.to_le_bytes()); // pw_gid
+    record[32..40].copy_from_slice(&ptrs[2].to_le_bytes()); // pw_class
+    record[40..48].copy_from_slice(&ptrs[3].to_le_bytes()); // pw_gecos
+    record[48..56].copy_from_slice(&ptrs[4].to_le_bytes()); // pw_dir
+    record[56..64].copy_from_slice(&ptrs[5].to_le_bytes()); // pw_shell
+
+    // SAFETY: `pwbuf` is the caller's 72-byte struct passwd.
+    unsafe {
+        crate::guest_write(pwbuf, &record);
+        crate::guest_write_u64(result, pwbuf);
+    }
+    regs.set_ret_i32(0);
 }
 
 fn s_getpwnam(env: &mut Environment, regs: &mut Regs) {
@@ -13816,6 +13887,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("getsectiondata", s_getsectiondata));
     table.push(("getpwnam", s_getpwnam));
     table.push(("getpwuid", s_getpwuid));
+    table.push(("getpwuid_r", s_getpwuid_r));
     table.push(("setlocale", s_setlocale));
     table.push(("localeconv", s_localeconv));
     table.push(("newlocale", s_newlocale));
@@ -15794,5 +15866,70 @@ mod statfs_tests {
         state(&mut env).libc.fd_map.remove(&3);
         drop(host);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod passwd_tests {
+    use super::*;
+
+    /// C++ static initializers in bili-universal call
+    /// `getpwuid_r(geteuid(), &pw, buf, sizeof buf, &result)`. The emulated
+    /// account is "mobile" with uid 501; the call must fill the caller's
+    /// 72-byte Darwin `struct passwd` and point each string field into `buf`.
+    #[test]
+    fn getpwuid_r_fills_the_callers_passwd_struct_and_buffer() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        let pwbuf = guest_malloc(72).to_bits();
+        let buf = guest_malloc(0x400).to_bits();
+        let result = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write_u64(result, 0xdead_beef) };
+        let mut regs = Regs::new();
+        regs.x[0] = GUEST_UID as u64;
+        regs.x[1] = pwbuf;
+        regs.x[2] = buf;
+        regs.x[3] = 0x400;
+        regs.x[4] = result;
+        s_getpwuid_r(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(unsafe { crate::guest_read_u64(result) }, pwbuf);
+        let name = unsafe { crate::guest_read_u64(pwbuf) };
+        assert_eq!(crate::guest_cstring(&env, name).as_deref(), Some("mobile"));
+        let password = unsafe { crate::guest_read_u64(pwbuf + 8) };
+        assert_eq!(crate::guest_cstring(&env, password).as_deref(), Some("*"));
+        assert_eq!(unsafe { crate::guest_read_u32(pwbuf + 16) }, GUEST_UID);
+        assert_eq!(unsafe { crate::guest_read_u32(pwbuf + 20) }, GUEST_GID);
+        let dir = unsafe { crate::guest_read_u64(pwbuf + 48) };
+        assert_eq!(
+            crate::guest_cstring(&env, dir).as_deref(),
+            Some(env.sandbox_root.to_string_lossy().as_ref())
+        );
+        let shell = unsafe { crate::guest_read_u64(pwbuf + 56) };
+        assert_eq!(
+            crate::guest_cstring(&env, shell).as_deref(),
+            Some("/bin/sh")
+        );
+
+        // Unknown uid: success with a NULL result pointer.
+        unsafe { crate::guest_write_u64(result, 0xdead_beef) };
+        let mut regs = Regs::new();
+        regs.x[0] = 12345;
+        regs.x[1] = pwbuf;
+        regs.x[2] = buf;
+        regs.x[3] = 0x400;
+        regs.x[4] = result;
+        s_getpwuid_r(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(unsafe { crate::guest_read_u64(result) }, 0);
+
+        // A string buffer too small for the record reports ERANGE.
+        let mut regs = Regs::new();
+        regs.x[0] = GUEST_UID as u64;
+        regs.x[1] = pwbuf;
+        regs.x[2] = buf;
+        regs.x[3] = 8;
+        regs.x[4] = result;
+        s_getpwuid_r(&mut env, &mut regs);
+        assert_eq!(regs.x[0], DERANGE as u64);
     }
 }

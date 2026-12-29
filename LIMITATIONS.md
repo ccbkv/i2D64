@@ -53,6 +53,9 @@ clearly — nothing silently fakes success (unless the opt-in
   zeroed tables, and HLE containers use their own object model, so
   app-provided retain/release/equal/hash callbacks in
   `CFDictionaryCreateMutable` and friends are ignored.
+- User-database queries are synthetic: `getpwuid`/`getpwnam`/`getpwuid_r`
+  describe the single "mobile" account (uid/gid 501, home = sandbox root,
+  shell `/bin/sh`); no host account information is exposed.
 - `pthread` functions are not yet registered (the pthread module
   lands with threading support). Guest code calling them hits the
   unimplemented path.
