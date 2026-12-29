@@ -247,6 +247,7 @@ pub fn builtin_superclass(name: &str) -> &'static str {
         | "UIRotationGestureRecognizer"
         | "UISwipeGestureRecognizer"
         | "UILongPressGestureRecognizer" => "UIGestureRecognizer",
+        "CALayer" => "NSObject",
         _ if name.ends_with("Layer") => "CALayer",
         _ if name.ends_with("ViewController") => "UIViewController",
         _ if name.ends_with("View") => "UIView",
@@ -4437,6 +4438,11 @@ mod notif_tests {
         assert_eq!(
             objc.classes["UIView"].superclass.as_deref(),
             Some("UIResponder")
+        );
+        assert_eq!(
+            objc.classes["CALayer"].superclass.as_deref(),
+            Some("NSObject"),
+            "CALayer must not be its own superclass"
         );
     }
 }
