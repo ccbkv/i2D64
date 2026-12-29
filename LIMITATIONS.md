@@ -134,6 +134,17 @@ clearly — nothing silently fakes success (unless the opt-in
 
 ## Swift
 
+- Imported Swift value-type metadata is synthesized from a small layout table
+  (`swift_value_layout` in `crates/i2d64-hle/src/swift.rs`) because
+  libswiftCore/libswiftFoundation/libswiftDispatch are HLE-backed. Struct/enum
+  metadata accessors (`$s...VMa` / `$s...OMa`) get a synthesized metadata
+  record with a value witness table (size, stride, POD flags) and the right
+  `MetadataKind`; unknown types fall back to a 16-byte/8-aligned POD box, and
+  no field-offset vectors or protocol witness tables are materialized, so
+  generic code relying on the exact stride of a larger value type can still
+  misbehave. Class metadata accessors (`$s...CMa`) are not synthesized.
+  `String(format:)` formats only integer conversions; other conversions and
+  width/flags are copied verbatim.
 - `libswiftCore` and `libswift_Concurrency` are routed to HLE, so only the
   non-inlinable stdlib entry points can be answered. `Hasher.init()` and
   `Hasher.init(_seed:)` are implemented (`crates/i2d64-hle/src/swift.rs`) and

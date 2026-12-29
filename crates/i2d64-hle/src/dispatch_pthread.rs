@@ -985,7 +985,7 @@ fn dispatch_wait_kind(timeout: u64) -> Wait {
     }
 }
 
-fn monotonic_ns() -> u64 {
+pub(crate) fn monotonic_ns() -> u64 {
     // SAFETY: plain clock read into a stack timespec.
     unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();

@@ -397,12 +397,19 @@ pub fn register_all(env: &mut Environment) {
     libc::init(env);
     objc::init(env);
     // Route unresolved symbols from whole known families (all std::string
-    // operator+/comparison overloads, to_string, stoi) to real handlers
-    // instead of dead return-0 stubs — future manglings included.
-    env.on_missing_symbol_fn = Some(dispatch_pthread::family_resolve);
+    // operator+/comparison overloads, to_string, stoi; Swift type-metadata
+    // accessors) to real handlers instead of dead return-0 stubs — future
+    // manglings included.
+    env.on_missing_symbol_fn = Some(missing_symbol_family);
     dispatch_pthread::init(env);
     foundation::init(env);
     metal_vk::init(env);
+}
+
+/// Family resolver invoked by the loader for any unresolved symbol. libc++
+/// string/ostream families first, then Swift type-metadata accessors.
+fn missing_symbol_family(name: &str) -> Option<i2d64_core::abi::HostFn> {
+    dispatch_pthread::family_resolve(name).or_else(|| swift::family_resolve(name))
 }
 
 #[cfg(test)]

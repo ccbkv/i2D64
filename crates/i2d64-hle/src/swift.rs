@@ -1854,6 +1854,8 @@ const SWIFT_VWT_LEN: GuestUSize = 0x58;
 const SWIFT_VWT_SIZE_OFFSET: GuestUSize = 0x40;
 /// `MetadataKind` for a Swift struct.
 const SWIFT_METADATA_KIND_STRUCT: u64 = 1;
+/// `MetadataKind` for a Swift enum.
+const SWIFT_METADATA_KIND_ENUM: u64 = 2;
 
 // HLE entry points used as value-witness function pointers. They are
 // registered so `host_stub_for_symbol` can hand out guest-callable
@@ -1960,6 +1962,18 @@ fn synthetic_struct_metadata(
     size: GuestUSize,
     align: GuestUSize,
 ) -> Option<GuestUSize> {
+    synthetic_value_metadata(env, key, size, align, SWIFT_METADATA_KIND_STRUCT)
+}
+
+/// Like [synthetic_struct_metadata] but with an explicit `MetadataKind`
+/// (1 = struct, 2 = enum).
+fn synthetic_value_metadata(
+    env: &mut Environment,
+    key: &'static str,
+    size: GuestUSize,
+    align: GuestUSize,
+    kind: u64,
+) -> Option<GuestUSize> {
     {
         let cache = struct_metadata_cache()
             .lock()
@@ -2004,7 +2018,7 @@ fn synthetic_struct_metadata(
         crate::guest_write_u32(vwt_base + SWIFT_VWT_SIZE_OFFSET + 16, flags);
         crate::guest_write_u32(vwt_base + SWIFT_VWT_SIZE_OFFSET + 20, 0);
         crate::guest_write_u64(record_base, vwt);
-        crate::guest_write_u64(record_base + 8, SWIFT_METADATA_KIND_STRUCT);
+        crate::guest_write_u64(record_base + 8, kind);
         crate::guest_write_u64(record_base + 16, 0);
         crate::guest_write_u64(record_base + 24, 0);
     }
@@ -2040,6 +2054,431 @@ pub fn s_swift_string_encoding_metadata(env: &mut Environment, regs: &mut Regs) 
             regs.x[1] = 0xff;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Swift overlay value types and their type-metadata accessors
+//
+// libswiftCore / libswiftFoundation / libswiftDispatch are HLE-backed, so
+// every type they export reaches the guest through a missing symbol. The
+// metadata accessors (`$s...VMa` / `$s...OMa`) can be synthesized generically
+// from a layout table; the few value types on BiliBili's start-up path also
+// have their trivial accessors (UUID.init/uuidString, DispatchQoS statics,
+// DispatchQueue's Swift initializer) implemented here.
+// ---------------------------------------------------------------------------
+
+/// `(size, alignment)` for imported Swift value types whose metadata the app
+/// reaches through a `...VMa` / `...OMa` accessor. Keyed by the type mangling
+/// without the `$s` prefix. Unknown types fall back to a conservative
+/// 16-byte, 8-aligned POD box (enough for every Foundation/Dispatch value
+/// type the app touches here; the app's generic code uses the metadata's
+/// stride consistently).
+fn swift_value_layout(mangling: &str) -> (GuestUSize, GuestUSize) {
+    const TABLE: &[(&str, GuestUSize, GuestUSize)] = &[
+        // Foundation value types.
+        ("10Foundation4UUIDV", 16, 8),
+        ("10Foundation4DateV", 8, 8),
+        ("10Foundation4DataV", 16, 8),
+        // Dispatch overlay.
+        ("8Dispatch0A3QoSV", 16, 8),
+        ("8Dispatch0A3QoSV0B6SClassO", 1, 1),
+        ("8Dispatch0A4TimeV", 8, 8),
+        ("8Dispatch0A12TimeIntervalO", 9, 8),
+        ("8Dispatch0A13WorkItemFlagsV", 8, 8),
+        ("So17OS_dispatch_queueC8DispatchE10AttributesV", 8, 8),
+        ("So17OS_dispatch_queueC8DispatchE16SchedulerOptionsV", 8, 8),
+        (
+            "So17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyO",
+            1,
+            1,
+        ),
+    ];
+    match TABLE.iter().find(|(name, _, _)| *name == mangling) {
+        Some((_, size, align)) => (*size, *align),
+        None => (16, 8),
+    }
+}
+
+/// Family resolver for Swift type-metadata accessors (`$s...VMa`,
+/// `$s...OMa`). Class metadata accessors (`...CMa`) stay unresolved: Swift
+/// class metadata is an Objective-C class object, which a synthetic value
+/// record cannot replace.
+pub fn family_resolve(name: &str) -> Option<HostFn> {
+    let clean = name.trim_start_matches('\0');
+    let clean = clean.strip_prefix("missing:").unwrap_or(clean);
+    let clean = clean.trim_start_matches('_');
+    if !clean.starts_with("$s") {
+        return None;
+    }
+    if clean.ends_with("VMa") || clean.ends_with("OMa") {
+        return Some(s_swift_generic_type_metadata);
+    }
+    None
+}
+
+/// Generic handler for synthesized `VMa` / `OMa` accessors; the concrete type
+/// comes from the symbol currently being dispatched.
+pub fn s_swift_generic_type_metadata(env: &mut Environment, regs: &mut Regs) {
+    let symbol = env
+        .current_dispatch_symbol()
+        .map(|s| s.trim_start_matches('\0').to_string())
+        .unwrap_or_default();
+    let clean = symbol.trim_start_matches('\0');
+    let clean = clean.strip_prefix("missing:").unwrap_or(clean);
+    let clean = clean.trim_start_matches('_');
+    let Some(mangled) = clean.strip_prefix("$s") else {
+        regs.x[0] = 0;
+        regs.x[1] = 0xff;
+        return;
+    };
+    let type_mangling = mangled.strip_suffix("Ma").unwrap_or(mangled);
+    let (size, align) = swift_value_layout(type_mangling);
+    let kind = if mangled.ends_with("OMa") {
+        SWIFT_METADATA_KIND_ENUM
+    } else {
+        SWIFT_METADATA_KIND_STRUCT
+    };
+    // The metadata cache is keyed by `&'static str`; leak one short string per
+    // accessor (bounded by the number of imported accessors).
+    let key: &'static str = Box::leak(clean.to_string().into_boxed_str());
+    match synthetic_value_metadata(env, key, size, align, kind) {
+        Some(metadata) => {
+            regs.x[0] = metadata;
+            regs.x[1] = 0; // MetadataState::complete
+        }
+        None => {
+            i2d64_log::log_once!(
+                "[swift] metadata accessor {clean}: could not build metadata (no host trampolines?); returning incomplete metadata"
+            );
+            regs.x[0] = 0;
+            regs.x[1] = 0xff;
+        }
+    }
+}
+
+// ---- Foundation.UUID ------------------------------------------------------
+
+const SWIFT_UUID_BYTES: GuestUSize = 16;
+
+/// `(extension in Foundation): Foundation.UUID.init()` — resilient value-type
+/// initializer: the 16-byte result buffer arrives in x8.
+pub fn s_swift_uuid_init(_env: &mut Environment, regs: &mut Regs) {
+    let out = regs.x[8];
+    if out == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let mut bytes = [0u8; SWIFT_UUID_BYTES as usize];
+    crate::libc::host_entropy(&mut bytes);
+    // SAFETY: x8 is the caller's 16-byte UUID result buffer.
+    unsafe { crate::guest_write(out, &bytes) };
+    regs.x[0] = out;
+    regs.x[8] = out;
+}
+
+/// `(extension in Foundation): Foundation.UUID.uuidString.getter` — self
+/// pointer in x20, Swift String returned in x0/x1.
+pub fn s_swift_uuid_uuid_string(env: &mut Environment, regs: &mut Regs) {
+    let self_ptr = regs.x[20];
+    let mut bytes = [0u8; SWIFT_UUID_BYTES as usize];
+    if self_ptr != 0 && env.memory.is_mapped(self_ptr, SWIFT_UUID_BYTES) {
+        // SAFETY: the mapped range covers the 16-byte UUID value.
+        bytes.copy_from_slice(&unsafe { crate::guest_read(self_ptr, SWIFT_UUID_BYTES as usize) });
+    }
+    let text = format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+        bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    );
+    let words = swift_string_words(text.as_bytes()).unwrap_or_else(swift_empty_string_words);
+    regs.x[0] = words[0];
+    regs.x[1] = words[1];
+}
+
+/// `(extension in Foundation): Foundation.UUID.==` — both resilient values
+/// arrive as pointers.
+pub fn s_swift_uuid_equal(env: &mut Environment, regs: &mut Regs) {
+    let lhs = regs.arg_int(0);
+    let rhs = regs.arg_int(1);
+    let equal = lhs != 0
+        && rhs != 0
+        && env.memory.is_mapped(lhs, SWIFT_UUID_BYTES)
+        && env.memory.is_mapped(rhs, SWIFT_UUID_BYTES)
+        && unsafe { crate::guest_read(lhs, SWIFT_UUID_BYTES as usize) }
+            == unsafe { crate::guest_read(rhs, SWIFT_UUID_BYTES as usize) };
+    regs.set_ret_bool(equal);
+}
+
+// ---- Swift.Dispatch overlay ----------------------------------------------
+
+fn swift_ret_string(regs: &mut Regs, text: &str) {
+    let words = swift_string_words(text.as_bytes()).unwrap_or_else(swift_empty_string_words);
+    regs.x[0] = words[0];
+    regs.x[1] = words[1];
+}
+
+/// `DispatchQoS` is `{ qosClass: QoSClass (u8), relativePriority: Int }`
+/// (16 bytes, 8-aligned); the tag values follow the QOSClass declaration
+/// order: background=0, utility=1, default=2, userInitiated=3,
+/// userInteractive=4, unspecified=5.
+fn dispatch_qos_static(regs: &mut Regs, tag: u8) {
+    let out = regs.x[8];
+    if out != 0 {
+        let mut value = [0u8; 16];
+        value[0] = tag;
+        // SAFETY: x8 is the caller's 16-byte DispatchQoS result buffer.
+        unsafe { crate::guest_write(out, &value) };
+    }
+    regs.x[0] = out;
+    regs.x[8] = out;
+}
+
+pub fn s_swift_dispatch_qos_background(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_qos_static(regs, 0);
+}
+
+pub fn s_swift_dispatch_qos_utility(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_qos_static(regs, 1);
+}
+
+pub fn s_swift_dispatch_qos_default(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_qos_static(regs, 2);
+}
+
+pub fn s_swift_dispatch_qos_user_initiated(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_qos_static(regs, 3);
+}
+
+pub fn s_swift_dispatch_qos_user_interactive(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_qos_static(regs, 4);
+}
+
+pub fn s_swift_dispatch_qos_unspecified(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_qos_static(regs, 5);
+}
+
+fn dispatch_enum_case(regs: &mut Regs, tag: u64) {
+    regs.set_ret_int(tag);
+}
+
+pub fn s_swift_dispatch_qosclass_background(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_enum_case(regs, 0);
+}
+
+pub fn s_swift_dispatch_qosclass_utility(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_enum_case(regs, 1);
+}
+
+pub fn s_swift_dispatch_qosclass_default(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_enum_case(regs, 2);
+}
+
+pub fn s_swift_dispatch_qosclass_user_initiated(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_enum_case(regs, 3);
+}
+
+pub fn s_swift_dispatch_qosclass_user_interactive(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_enum_case(regs, 4);
+}
+
+pub fn s_swift_dispatch_qosclass_unspecified(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_enum_case(regs, 5);
+}
+
+/// `DispatchQoS.qosClass` getter: self is indirect (x20) for the resilient
+/// DispatchQoS struct.
+pub fn s_swift_dispatch_qos_class(env: &mut Environment, regs: &mut Regs) {
+    let self_ptr = regs.x[20];
+    let tag = if self_ptr != 0 && env.memory.is_mapped(self_ptr, 1) {
+        // SAFETY: the mapped range covers the qosClass tag byte.
+        unsafe { crate::guest_read(self_ptr, 1)[0] }
+    } else {
+        5
+    };
+    regs.set_ret_int(tag as u64);
+}
+
+/// `DispatchQueue.Attributes.concurrent`: an OptionSet whose rawValue is
+/// `1 << 1` on Darwin; returned indirectly through x8.
+pub fn s_swift_dispatch_attributes_concurrent(_env: &mut Environment, regs: &mut Regs) {
+    let out = regs.x[8];
+    if out != 0 {
+        // SAFETY: x8 is the caller's 8-byte Attributes result buffer.
+        unsafe { crate::guest_write_u64(out, 1 << 1) };
+    }
+    regs.x[0] = out;
+    regs.x[8] = out;
+}
+
+pub fn s_swift_dispatch_autorelease_inherit(_env: &mut Environment, regs: &mut Regs) {
+    dispatch_enum_case(regs, 0);
+}
+
+/// `DispatchTime.now()` — monotonic nanoseconds, returned indirectly in x8.
+pub fn s_swift_dispatch_time_now(_env: &mut Environment, regs: &mut Regs) {
+    let out = regs.x[8];
+    let now = crate::dispatch_pthread::monotonic_ns();
+    if out != 0 {
+        // SAFETY: x8 is the caller's 8-byte DispatchTime result buffer.
+        unsafe { crate::guest_write_u64(out, now) };
+    }
+    regs.x[0] = out;
+    regs.x[8] = out;
+}
+
+/// `DispatchTime.distantFuture` — `DISPATCH_TIME_FOREVER`.
+pub fn s_swift_dispatch_time_distant_future(_env: &mut Environment, regs: &mut Regs) {
+    let out = regs.x[8];
+    if out != 0 {
+        // SAFETY: x8 is the caller's 8-byte DispatchTime result buffer.
+        unsafe { crate::guest_write_u64(out, u64::MAX) };
+    }
+    regs.x[0] = out;
+    regs.x[8] = out;
+}
+
+/// `DispatchTime.uptimeNanoseconds` getter: self pointer in x20.
+pub fn s_swift_dispatch_time_uptime_nanos(env: &mut Environment, regs: &mut Regs) {
+    let self_ptr = regs.x[20];
+    let value = if self_ptr != 0 && env.memory.is_mapped(self_ptr, 8) {
+        // SAFETY: the mapped range covers the rawValue word.
+        unsafe { crate::guest_read_u64(self_ptr) }
+    } else {
+        0
+    };
+    regs.set_ret_int(value);
+}
+
+/// `DispatchQueue.main` class property.
+pub fn s_swift_dispatch_queue_main(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(crate::state(env).dispatch.main_queue_ptr);
+}
+
+/// `DispatchQueue.global(qos:)` class function.
+pub fn s_swift_dispatch_queue_global(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(crate::state(env).dispatch.global_queue_ptr);
+}
+
+/// `DispatchQueue.label` getter (self in x20 for the Swift method).
+pub fn s_swift_dispatch_queue_label(env: &mut Environment, regs: &mut Regs) {
+    let self_obj = if regs.x[20] != 0 {
+        regs.x[20]
+    } else {
+        regs.x[0]
+    };
+    let label_ptr = crate::state(env)
+        .dispatch
+        .queue_labels
+        .get(&self_obj)
+        .copied()
+        .unwrap_or(0);
+    let text = if label_ptr != 0 {
+        crate::guest_cstring(env, label_ptr)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| "i2d64.queue".to_string());
+    swift_ret_string(regs, &text);
+}
+
+/// `extension Dispatch: DispatchQueue.init(label:qos:attributes:autoreleaseFrequency:target:)`.
+/// Label String arrives in x0/x1; the resilient parameter values are passed
+/// indirectly in x2 (DispatchQoS*), x3 (Attributes*) and x4
+/// (AutoreleaseFrequency*); the target queue (or nil) is x5. The HLE queue
+/// ignores QoS/attributes (all work drains on the main queue) but keeps the
+/// label for `dispatch_queue_get_label`.
+pub fn s_swift_dispatch_queue_init(env: &mut Environment, regs: &mut Regs) {
+    let label = swift_string_contents(env, regs.x[0], regs.x[1]).unwrap_or_default();
+    let q = crate::state(env).objc.alloc_object("OS_dispatch_queue");
+    if q != 0 {
+        let text = String::from_utf8_lossy(&label).into_owned();
+        let cstr = crate::guest_strdup(&text);
+        crate::state(env).dispatch.queue_labels.insert(q, cstr);
+        let target = regs.x[5];
+        if target != 0 && target != q {
+            crate::state(env).dispatch.queue_targets.insert(q, target);
+        }
+    }
+    regs.set_ret_int(q);
+}
+
+/// `Swift.String.hashValue` getter: the 16-byte String value arrives in
+/// x0/x1. Any stable hash satisfies the app's use (`"%lx"` label suffix).
+pub fn s_swift_string_hash_value(env: &mut Environment, regs: &mut Regs) {
+    let bytes = swift_string_contents(env, regs.x[0], regs.x[1]).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    regs.set_ret_int(hash);
+}
+
+/// First CVarArg word of a variadic `String(format:)` call. The compiler
+/// builds a heap box/array whose layout is `{ 16-byte header, count,
+/// capacity, ... }`; element 0 sits at +0x20 in the shape BiliBili emits.
+fn swift_first_cvararg(env: &Environment, args: GuestUSize) -> Option<u64> {
+    if args == 0 || !env.memory.is_mapped(args, 0x28) {
+        return None;
+    }
+    // SAFETY: the checked range covers the array header and element 0.
+    Some(unsafe { crate::guest_read_u64(args + 0x20) })
+}
+
+/// `(extension in Foundation): String.init(format: String, _ arguments: CVarArg...)`
+/// and `String.init(format: String, arguments: [CVarArg])`.
+///
+/// Only integer conversions (`d/i/u/x/X/o/c`, with any length modifier) are
+/// formatted, from the first CVarArg word; other conversions are copied
+/// verbatim because their CVarArg payloads are not modelled yet.
+pub fn s_swift_string_format(env: &mut Environment, regs: &mut Regs) {
+    let format = swift_string_contents(env, regs.x[0], regs.x[1]).unwrap_or_default();
+    let args = regs.x[2];
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < format.len() {
+        let byte = format[i];
+        if byte != b'%' {
+            out.push(char::from(byte));
+            i += 1;
+            continue;
+        }
+        if i + 1 < format.len() && format[i + 1] == b'%' {
+            out.push('%');
+            i += 2;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < format.len() && !format[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i >= format.len() {
+            out.push_str(&String::from_utf8_lossy(&format[start..]));
+            break;
+        }
+        let conv = format[i];
+        let spec = String::from_utf8_lossy(&format[start..=i]).into_owned();
+        i += 1;
+        match conv {
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'c' => {
+                let value = swift_first_cvararg(env, args).unwrap_or(0);
+                let piece = match conv {
+                    b'x' => format!("{value:x}"),
+                    b'X' => format!("{value:X}"),
+                    b'o' => format!("{value:o}"),
+                    b'c' => char::from(value as u8).to_string(),
+                    b'd' | b'i' => format!("{}", value as i64),
+                    _ => format!("{value}"),
+                };
+                out.push_str(&piece);
+            }
+            _ => out.push_str(&spec),
+        }
+    }
+    let words = swift_string_words(out.as_bytes()).unwrap_or_else(swift_empty_string_words);
+    regs.x[0] = words[0];
+    regs.x[1] = words[1];
 }
 
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
@@ -2172,6 +2611,105 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("swift_arrayInitWithTakeFrontToBack", s_swift_array_init_take));
     table.push(("swift_arrayInitWithTakeBackToFront", s_swift_array_init_take));
     table.push(("swift_arrayDestroy", s_swift_array_destroy));
+
+    // ---- Swift overlay value types / Dispatch overlay ----
+    // (Type-metadata accessors themselves are resolved by `family_resolve`.)
+    table.push(("$s10Foundation4UUIDVACycfC", s_swift_uuid_init));
+    table.push((
+        "$s10Foundation4UUIDV10uuidStringSSvg",
+        s_swift_uuid_uuid_string,
+    ));
+    table.push(("$s10Foundation4UUIDV2eeoiySbAC_ACtFZ", s_swift_uuid_equal));
+    table.push(("$sSS9hashValueSivg", s_swift_string_hash_value));
+    table.push((
+        "$sSS10FoundationE6format_S2Sh_s7CVarArg_pdtcfC",
+        s_swift_string_format,
+    ));
+    table.push((
+        "$sSS10FoundationE6format9argumentsS2Sh_Says7CVarArg_pGhtcfC",
+        s_swift_string_format,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV10backgroundACvgZ",
+        s_swift_dispatch_qos_background,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV7utilityACvgZ",
+        s_swift_dispatch_qos_utility,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV7defaultACvgZ",
+        s_swift_dispatch_qos_default,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV13userInitiatedACvgZ",
+        s_swift_dispatch_qos_user_initiated,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV15userInteractiveACvgZ",
+        s_swift_dispatch_qos_user_interactive,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV11unspecifiedACvgZ",
+        s_swift_dispatch_qos_unspecified,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV0B6SClassO10backgroundyA2EmFWC",
+        s_swift_dispatch_qosclass_background,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV0B6SClassO7utilityyA2EmFWC",
+        s_swift_dispatch_qosclass_utility,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV0B6SClassO7defaultyA2EmFWC",
+        s_swift_dispatch_qosclass_default,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV0B6SClassO13userInitiatedyA2EmFWC",
+        s_swift_dispatch_qosclass_user_initiated,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV0B6SClassO15userInteractiveyA2EmFWC",
+        s_swift_dispatch_qosclass_user_interactive,
+    ));
+    table.push((
+        "$s8Dispatch0A3QoSV8qosClassAC0B6SClassOvg",
+        s_swift_dispatch_qos_class,
+    ));
+    table.push((
+        "$sSo17OS_dispatch_queueC8DispatchE10AttributesV10concurrentAEvgZ",
+        s_swift_dispatch_attributes_concurrent,
+    ));
+    table.push((
+        "$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyO7inherityA2EmFWC",
+        s_swift_dispatch_autorelease_inherit,
+    ));
+    table.push(("$s8Dispatch0A4TimeV3nowACyFZ", s_swift_dispatch_time_now));
+    table.push((
+        "$s8Dispatch0A4TimeV13distantFutureACvgZ",
+        s_swift_dispatch_time_distant_future,
+    ));
+    table.push((
+        "$s8Dispatch0A4TimeV17uptimeNanosecondss6UInt64Vvg",
+        s_swift_dispatch_time_uptime_nanos,
+    ));
+    table.push((
+        "$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ",
+        s_swift_dispatch_queue_main,
+    ));
+    table.push((
+        "$sSo17OS_dispatch_queueC8DispatchE6global3qosAbC0D3QoSV0G6SClassO_tFZ",
+        s_swift_dispatch_queue_global,
+    ));
+    table.push((
+        "$sSo17OS_dispatch_queueC8DispatchE5labelSSvg",
+        s_swift_dispatch_queue_label,
+    ));
+    table.push((
+        "$sSo17OS_dispatch_queueC8DispatchE5label3qos10attributes20autoreleaseFrequency6targetABSS_AC0D3QoSVAbCE10AttributesVAbCE011AutoreleaseI0OABSgtcfC",
+        s_swift_dispatch_queue_init,
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -3142,5 +3680,154 @@ mod tests {
         let mut env = Environment::new(Settings::default());
         crate::register_all(&mut env);
         assert!(env.dyld.lookup("_swift_arrayDestroy").is_some());
+    }
+
+    #[test]
+    fn swift_metadata_accessor_family_synthesizes_complete_metadata() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("host pool");
+        crate::register_all(&mut env);
+
+        let handler =
+            family_resolve("_$s10Foundation4UUIDVMa").expect("UUID metadata accessor family");
+        let idx = env.dyld.register("_$s10Foundation4UUIDVMa", handler);
+        let mut regs = Regs::new();
+        env.current_dispatch_index = idx;
+        handler(&mut env, &mut regs);
+        env.current_dispatch_index = 0;
+        assert_eq!(regs.x[1], 0, "metadata is complete");
+        let metadata = regs.x[0];
+        assert_ne!(metadata, 0);
+        let vwt = unsafe { crate::guest_read_u64(metadata - 8) };
+        assert_eq!(
+            unsafe { crate::guest_read_u64(vwt + SWIFT_VWT_SIZE_OFFSET) },
+            16,
+            "UUID value size"
+        );
+        assert_eq!(
+            unsafe { crate::guest_read_u64(metadata) },
+            SWIFT_METADATA_KIND_STRUCT
+        );
+
+        // Enum accessors get the enum metadata kind.
+        let handler = family_resolve("_$s8Dispatch0A3QoSV0B6SClassOMa")
+            .expect("enum metadata accessor family");
+        let idx = env.dyld.register("_$s8Dispatch0A3QoSV0B6SClassOMa", handler);
+        let mut regs = Regs::new();
+        env.current_dispatch_index = idx;
+        handler(&mut env, &mut regs);
+        env.current_dispatch_index = 0;
+        assert_eq!(regs.x[1], 0);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(regs.x[0]) },
+            SWIFT_METADATA_KIND_ENUM
+        );
+
+        // Class metadata accessors stay with the normal missing-symbol path.
+        assert!(family_resolve("_$s10Foundation11JSONDecoderCMa").is_none());
+    }
+
+    #[test]
+    fn swift_uuid_init_and_uuid_string() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let out = i2d64_core::memory::guest_malloc(16).to_bits();
+        let mut regs = Regs::new();
+        regs.x[8] = out;
+        s_swift_uuid_init(&mut env, &mut regs);
+        let bytes = unsafe { crate::guest_read(out, 16) };
+
+        let mut regs = Regs::new();
+        regs.x[20] = out;
+        s_swift_uuid_uuid_string(&mut env, &mut regs);
+        let text = String::from_utf8(
+            swift_string_contents(&mut env, regs.x[0], regs.x[1]).expect("readable uuid string"),
+        )
+        .unwrap();
+        let expected = format!(
+            "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        );
+        assert_eq!(text, expected);
+        assert_eq!(text.len(), 36);
+
+        let other = i2d64_core::memory::guest_malloc(16).to_bits();
+        unsafe { crate::guest_write(other, &bytes) };
+        let mut regs = Regs::new();
+        regs.x[0] = out;
+        regs.x[1] = other;
+        s_swift_uuid_equal(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+    }
+
+    #[test]
+    fn swift_dispatch_overlay_values_have_expected_layout() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let out = i2d64_core::memory::guest_malloc(16).to_bits();
+
+        let mut regs = Regs::new();
+        regs.x[8] = out;
+        s_swift_dispatch_qos_unspecified(&mut env, &mut regs);
+        let qos = unsafe { crate::guest_read(out, 16) };
+        assert_eq!(qos[0], 5, "unspecified tag");
+        assert_eq!(&qos[8..16], &[0u8; 8], "relativePriority");
+
+        let mut regs = Regs::new();
+        regs.x[20] = out;
+        s_swift_dispatch_qos_class(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 5);
+
+        let mut regs = Regs::new();
+        regs.x[8] = out;
+        s_swift_dispatch_attributes_concurrent(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 2);
+
+        let mut regs = Regs::new();
+        regs.x[8] = out;
+        s_swift_dispatch_time_distant_future(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, u64::MAX);
+        let mut regs = Regs::new();
+        regs.x[8] = out;
+        s_swift_dispatch_time_now(&mut env, &mut regs);
+        assert_ne!(unsafe { crate::guest_read_u64(out) }, 0);
+
+        let mut regs = Regs::new();
+        s_swift_dispatch_qosclass_default(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 2);
+    }
+
+    #[test]
+    fn swift_string_hash_and_format_handle_integer_conversion() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+
+        let text = swift_string_words(b"abc").unwrap();
+        let mut regs = Regs::new();
+        regs.x[0] = text[0];
+        regs.x[1] = text[1];
+        s_swift_string_hash_value(&mut env, &mut regs);
+        let hash = regs.x[0];
+
+        let format = swift_string_words(b"%lx").unwrap();
+        let args = i2d64_core::memory::guest_malloc(0x30).to_bits();
+        unsafe {
+            crate::guest_write_u64(args + 0x10, 1);
+            crate::guest_write_u64(args + 0x18, 2);
+            crate::guest_write_u64(args + 0x20, 0x1a2b);
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = format[0];
+        regs.x[1] = format[1];
+        regs.x[2] = args;
+        s_swift_string_format(&mut env, &mut regs);
+        let text = String::from_utf8(
+            swift_string_contents(&mut env, regs.x[0], regs.x[1])
+                .expect("readable formatted string"),
+        )
+        .unwrap();
+        assert_eq!(text, "1a2b");
+        assert_ne!(hash, 0);
     }
 }
