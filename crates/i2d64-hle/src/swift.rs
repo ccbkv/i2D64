@@ -2414,6 +2414,71 @@ pub fn s_swift_string_hash_value(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(hash);
 }
 
+/// `Swift.CommandLine.argc` — the emulated process has one argument
+/// ("bili-universal").
+pub fn s_swift_commandline_argc(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(1);
+}
+
+/// `Swift.CommandLine.unsafeArgv` — pointer to a NULL-terminated argv array
+/// holding the executable name. Allocated per call; the runtime never frees
+/// `argv`.
+pub fn s_swift_commandline_argv(_env: &mut Environment, regs: &mut Regs) {
+    let prog = crate::guest_strdup("bili-universal");
+    let argv = i2d64_core::memory::guest_malloc(16).to_bits();
+    if argv != 0 {
+        // SAFETY: the 16-byte block holds the argv words.
+        unsafe {
+            crate::guest_write_u64(argv, prog);
+            crate::guest_write_u64(argv + 8, 0);
+        }
+    }
+    regs.set_ret_int(argv);
+}
+
+/// `(extension in Foundation): String._bridgeToObjectiveC()` — allocate an HLE
+/// NSString carrying the String's UTF-8 contents.
+pub fn s_swift_string_bridge_to_objectivec(env: &mut Environment, regs: &mut Regs) {
+    let text = swift_string_contents(env, regs.x[0], regs.x[1]).unwrap_or_default();
+    let ns = crate::state(env)
+        .objc
+        .alloc_nsstring(&String::from_utf8_lossy(&text));
+    regs.set_ret_int(ns);
+}
+
+/// `DispatchQueue.WorkItemFlags.barrier` — OptionSet rawValue `1 << 0`,
+/// returned indirectly through x8.
+pub fn s_swift_dispatch_workitem_flags_barrier(_env: &mut Environment, regs: &mut Regs) {
+    let out = regs.x[8];
+    if out != 0 {
+        // SAFETY: x8 is the caller's 8-byte WorkItemFlags result buffer.
+        unsafe { crate::guest_write_u64(out, 1) };
+    }
+    regs.x[0] = out;
+    regs.x[8] = out;
+}
+
+/// `extension Dispatch: DispatchQueue.async(group:qos:flags:execute:)`.
+/// Self is the queue in x20; x0 = DispatchGroup? (nil), x1 = DispatchQoS*
+/// (indirect), x2 = WorkItemFlags* (indirect), x3 = execute block. QoS/flags
+/// are ignored (all work drains on the main queue); the block is queued
+/// exactly like `dispatch_async`.
+pub fn s_swift_dispatch_queue_async_group(env: &mut Environment, regs: &mut Regs) {
+    let queue = regs.x[20];
+    let block = regs.x[3];
+    if block >= 0x10000 {
+        let mut r = Regs::new();
+        r.x[0] = if queue != 0 {
+            queue
+        } else {
+            crate::state(env).dispatch.main_queue_ptr
+        };
+        r.x[1] = block;
+        crate::dispatch_pthread::s_dispatch_async(env, &mut r);
+    }
+    regs.set_ret_int(0);
+}
+
 /// First CVarArg word of a variadic `String(format:)` call. The compiler
 /// builds a heap box/array whose layout is `{ 16-byte header, count,
 /// capacity, ... }`; element 0 sits at +0x20 in the shape BiliBili emits.
@@ -2736,6 +2801,26 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push((
         "$sSo17OS_dispatch_queueC8DispatchE5label3qos10attributes20autoreleaseFrequency6targetABSS_AC0D3QoSVAbCE10AttributesVAbCE011AutoreleaseI0OABSgtcfC",
         s_swift_dispatch_queue_init,
+    ));
+    table.push((
+        "$ss11CommandLineO4argcs5Int32VvgZ",
+        s_swift_commandline_argc,
+    ));
+    table.push((
+        "$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ",
+        s_swift_commandline_argv,
+    ));
+    table.push((
+        "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF",
+        s_swift_string_bridge_to_objectivec,
+    ));
+    table.push((
+        "$s8Dispatch0A13WorkItemFlagsV7barrierACvgZ",
+        s_swift_dispatch_workitem_flags_barrier,
+    ));
+    table.push((
+        "$sSo17OS_dispatch_queueC8DispatchE5async5group3qos5flags7executeySo0a1_b1_F0CSg_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF",
+        s_swift_dispatch_queue_async_group,
     ));
 }
 

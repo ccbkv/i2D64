@@ -27,6 +27,22 @@ clearly — nothing silently fakes success (unless the opt-in
   (Swift runtime hooks use it to resolve Swift classes by unmangled name).
   A NO answer still yields a synthesized class, unlike stock libobjc which
   returns nil.
+- HLE-synthesized UIKit classes are linked by the name-based
+  `objc::builtin_superclass` table (UINavigationController -> UIViewController
+  -> UIResponder, UIButton -> UIControl -> UIView -> UIResponder, ...) so
+  inherited selectors resolve for guest subclasses. The table covers only
+  common UIKit classes; methods stay sparse and an unknown selector returns
+  nil (logged once per class+selector, capped at 96 distinct selectors).
+  Missing methods observed on BiliBili 8.89.0 that remain gaps:
+  NSURLSession/NSURLSessionConfiguration (HLE has no Foundation/CFNetwork
+  networking layer at all), the NSDictionary-to-Swift.Dictionary bridge
+  (`Dictionary._unconditionallyBridgeFromObjectiveC`), and the
+  `GTMSessionFetcherUserDefaultsFactory` class methods (that class is not in
+  the binary's `__objc_classlist`, so the emulator only has an empty synthetic
+  class for it). `NSMapTable`/`NSHashTable`/`NSPointerArray` reuse the
+  dictionary/array object storage with strong references (no weakness), and
+  `NSOperationQueue`/`NSBlockOperation` run on the HLE main-queue drain
+  rather than a worker scheduler.
 - Availability checks (`_availability_version_check` and the compiler-rt
   builtins around it) answer from the emulated version in
   `Settings::ios_version`; the OS build string stays a fixed placeholder.
@@ -134,6 +150,11 @@ clearly — nothing silently fakes success (unless the opt-in
 
 ## Swift
 
+- The Objective-C -> Swift dictionary bridge
+  (`Dictionary._unconditionallyBridgeFromObjectiveC`) is not implemented; with
+  auto-stub it returns nil and the guest only survives the dereference because
+  of the null-pointer load recovery, so the conversion yields an empty/null
+  dictionary.
 - Imported Swift value-type metadata is synthesized from a small layout table
   (`swift_value_layout` in `crates/i2d64-hle/src/swift.rs`) because
   libswiftCore/libswiftFoundation/libswiftDispatch are HLE-backed. Struct/enum

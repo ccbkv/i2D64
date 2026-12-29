@@ -1,3 +1,55 @@
+## Round 72 — BiliBili 8.89.0 log: UIKit class hierarchy + missing-selector batch
+
+First auto-stub run analyzed (`i2d64-log-20261230-014111.txt`): the app booted
+to `UIApplicationMain` (delegate `BFCApplicationDelegate`), ran its frame loop
+and received touches, then exited with guest status 0. Only 7 distinct symbols
+were auto-stubbed and 26 selectors were missing; the structural finding was
+that HLE-synthesized UIKit classes were all linked to `NSObject`
+(`metal_vk::init` called `ensure_class(c, Some("NSObject"))`), so a guest
+`UINavigationController` subclass could not inherit `-view`,
+`-viewWillAppear:` or `-viewDidAppear:` from UIViewController. Those lookups
+returned nil (absorbed by the null-pointer load recovery) and the UI never got
+a usable view.
+
+- **HLE class hierarchy**: `objc::builtin_superclass` maps the common UIKit
+  classes (UIViewController -> UIResponder, UINavigationController ->
+  UIViewController, UIButton/UITextField -> UIControl, UIView -> UIResponder,
+  UIWindow/UIControl/UILabel/UIScrollView/... -> UIView, UITextView ->
+  UIScrollView, gesture recognizers -> UIGestureRecognizer, *Layer -> CALayer,
+  suffix fallbacks for *View/*ViewController/*GestureRecognizer). `metal_vk`
+  init and `resolve_dynamic_hle_variable` both use it, and `ensure_class`
+  upgrades a class first created with the generic NSObject link when it is
+  later ensured with a specific superclass.
+- **Missing selectors**: `-[UIApplication keyWindow]` (the key window made by
+  the app or by UIApplicationMain's fallback); `-[NSObject isMemberOfClass:]`;
+  `-methodForSelector:`/`+methodForSelector:` (one forwarding stub that
+  re-enters objc_msgSend with the real `_cmd`); `-[NSString containsString:]`
+  and `-stringByAddingPercentEscapesUsingEncoding:`; `-[NSProcessInfo
+  environment]` (HOME/TMPDIR/PATH/USER/LOGNAME/LANG);
+  `-[NSMutableArray enumerateObjectsUsingBlock:]` and
+  `enumerateObjectsWithOptions:usingBlock:` (block(obj, idx, &stop));
+  `NSMapTable`/`NSHashTable`/`NSPointerArray` (factory + set/get, add/remove,
+  count, enumeration; storage reuses the dictionary/array fields, weakness is
+  not modelled); `NSBlockOperation`/`NSOperation`/`NSOperationQueue` (block
+  operations and `addOperation:`/`addOperationWithBlock:` are scheduled on the
+  HLE main-queue drain); `CFRunLoopObserverCreateWithHandler` (inert observer
+  carrying the block).
+- **Auto-stub symbols**: `Swift.CommandLine.argc` / `unsafeArgv`;
+  `String._bridgeToObjectiveC()` (allocates an HLE NSString);
+  `DispatchQueue.WorkItemFlags.barrier` getter;
+  `DispatchQueue.async(group:qos:flags:execute:)` (self x20, block x3, queued
+  through dispatch_async; QoS/flags ignored).
+- **Still missing from the run** (documented in LIMITATIONS.md): NSURLSession /
+  NSURLSessionConfiguration (no Foundation/CFNetwork networking layer),
+  `Dictionary._unconditionallyBridgeFromObjectiveC`, the
+  `GTMSessionFetcherUserDefaultsFactory` class methods (the class is not in the
+  binary's __objc_classlist), and the 207 loader "patch site out of 128MB
+  range" warnings (TLS/counter/syscall patch sites; not reached by the app).
+- Tests: UIKit hierarchy / inherited `-view` lookup, and a registration check
+  covering the new selectors.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt on the new code.
+
 ## Round 71 — IPA import audit + Swift value-type/Dispatch overlay batch
 
 One-symbol-per-crash was clearly not going to scale, so this round starts from

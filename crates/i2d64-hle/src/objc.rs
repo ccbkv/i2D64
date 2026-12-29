@@ -209,6 +209,52 @@ impl Default for ObjCState {
     }
 }
 
+/// Superclass for HLE-synthesized UIKit / CoreAnimation classes. Method
+/// dispatch walks `ClassInfo.superclass` names, so these links are what make
+/// inherited selectors (`UIViewController.view`, `UIView.setFrame:` on a
+/// guest `UIWindow` subclass, ...) visible.
+pub fn builtin_superclass(name: &str) -> &'static str {
+    match name {
+        "UIResponder" => "NSObject",
+        "UIView" => "UIResponder",
+        "UIWindow"
+        | "UIControl"
+        | "UILabel"
+        | "UIImageView"
+        | "UIScrollView"
+        | "UITableView"
+        | "UICollectionView"
+        | "UIActivityIndicatorView"
+        | "UIStackView"
+        | "UIWebView"
+        | "WKWebView"
+        | "GLKView"
+        | "MTKView"
+        | "UIAlertView"
+        | "UIActionSheet"
+        | "MPVolumeView"
+        | "UITableViewCell"
+        | "UICollectionReusableView" => "UIView",
+        "UIButton" | "UITextField" => "UIControl",
+        "UITextView" => "UIScrollView",
+        "UICollectionViewCell" => "UICollectionReusableView",
+        "UIViewController" => "UIResponder",
+        "UINavigationController" | "UIAlertController" => "UIViewController",
+        "UIGestureRecognizer" => "NSObject",
+        "UITapGestureRecognizer"
+        | "UIPanGestureRecognizer"
+        | "UIPinchGestureRecognizer"
+        | "UIRotationGestureRecognizer"
+        | "UISwipeGestureRecognizer"
+        | "UILongPressGestureRecognizer" => "UIGestureRecognizer",
+        _ if name.ends_with("Layer") => "CALayer",
+        _ if name.ends_with("ViewController") => "UIViewController",
+        _ if name.ends_with("View") => "UIView",
+        _ if name.ends_with("GestureRecognizer") => "UIGestureRecognizer",
+        _ => "NSObject",
+    }
+}
+
 impl ObjCState {
     pub fn new() -> Self {
         let mut initialized_classes = std::collections::HashSet::new();
@@ -300,7 +346,23 @@ impl ObjCState {
     /// in guest memory if needed) and return its guest `Class` pointer.
     pub fn ensure_class(&mut self, name: &str, superclass: Option<&str>) -> GuestUSize {
         if let Some(info) = self.classes.get(name) {
-            return info.class_ptr;
+            let class_ptr = info.class_ptr;
+            // A class first created through the generic `NSObject` default can
+            // be re-ensured with its real UIKit superclass; upgrade the link so
+            // that inherited selectors resolve. Guest subclasses of HLE classes
+            // (e.g. a UINavigationController subclass calling -view) rely on
+            // this chain.
+            let want = superclass.unwrap_or("");
+            if !want.is_empty() && want != "NSObject" {
+                let current = info.superclass.as_deref().unwrap_or("");
+                if current.is_empty() || current == "NSObject" {
+                    self.method_gen = self.method_gen.wrapping_add(1);
+                    if let Some(cls) = self.classes.get_mut(name) {
+                        cls.superclass = Some(want.to_string());
+                    }
+                }
+            }
+            return class_ptr;
         }
         // Creating a class changes what walks find; drop the memo. Only the
         // creation path bumps (this fn also runs per object allocation).
@@ -686,20 +748,7 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
         if cls_name.is_empty() {
             return None;
         }
-        let sup = if cls_name.ends_with("ViewController") || cls_name == "UINavigationController" {
-            "UIViewController"
-        } else if cls_name.ends_with("View")
-            || cls_name == "UIWindow"
-            || cls_name == "UIControl"
-            || cls_name == "UIButton"
-            || cls_name == "UILabel"
-        {
-            "UIView"
-        } else if cls_name.ends_with("Layer") {
-            "CALayer"
-        } else {
-            "NSObject"
-        };
+        let sup = builtin_superclass(cls_name);
         let cls_ptr = crate::state(env).objc.ensure_class(cls_name, Some(sup));
         let meta_ptr = crate::state(env)
             .objc
@@ -2895,6 +2944,32 @@ fn invoke_block_with_arg(env: &mut Environment, block: GuestUSize, arg: GuestUSi
     }
 }
 
+/// Invoke a guest Objective-C block with integer/pointer arguments (x0 is the
+/// block itself, the arguments follow in x1..). Returns the block's x0 result.
+/// Used by NSArray's `enumerateObjectsUsingBlock:` and the NSOperation run
+/// paths.
+pub fn invoke_block_with_args(
+    env: &mut Environment,
+    block: GuestUSize,
+    args: &[GuestUSize],
+) -> GuestUSize {
+    if block < 0x10000 {
+        return 0;
+    }
+    let invoke_fn = unsafe { guest_read_u64(block + 16) };
+    if invoke_fn < 0x10000 {
+        return 0;
+    }
+    let mut regs = Regs::new();
+    regs.x[0] = block;
+    for (i, arg) in args.iter().enumerate().take(7) {
+        regs.x[i + 1] = *arg;
+    }
+    let stack_top = env.threads.current_stack_top();
+    let _ = i2d64_core::abi::call_guest_function(env, invoke_fn, &mut regs, &[], stack_top);
+    regs.x[0]
+}
+
 fn hm_notif_default_center(
     env: &mut Environment,
     regs: &mut Regs,
@@ -3115,6 +3190,44 @@ fn hm_nsobject_is_kind_of_class(
             .and_then(|cls| cls.superclass.as_deref());
     }
     regs.set_ret_bool(false);
+}
+
+/// `-[NSObject isMemberOfClass:]` — exact class match (no superclass walk).
+fn hm_nsobject_is_member_of_class(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    _sel: &str,
+) {
+    let (class, _) = resolve_receiver_class(env, receiver);
+    let expected = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&regs.x[2])
+        .map(|(name, _)| name.clone());
+    regs.set_ret_bool(expected.as_deref() == Some(class.as_str()));
+}
+
+/// `-methodForSelector:` / `+methodForSelector:`. HLE has no guest IMP for
+/// host-backed methods, so it returns one forwarding stub: calling it
+/// re-enters `objc_msgSend` with the real `_cmd`, so the selector's own
+/// implementation (or the normal missing-selector path) runs. Returning a
+/// non-nil IMP matches the real runtime's "method exists" answer for the
+/// selectors HLE implements.
+fn hm_nsobject_method_for_selector(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _receiver: GuestUSize,
+    _sel: &str,
+) {
+    let imp = match env.dyld.lookup("__i2d64_forward_imp") {
+        Some(idx) => env.host_stub_for_index(idx).unwrap_or(0),
+        None => {
+            let idx = env.dyld.register("__i2d64_forward_imp", s_objc_msgSend);
+            env.host_stub_for_index(idx).unwrap_or(0)
+        }
+    };
+    regs.set_ret_int(imp);
 }
 
 fn hm_nsobject_responds_to_selector(
@@ -3909,6 +4022,21 @@ pub fn init(env: &mut Environment) {
         "isKindOfClass:",
         MethodImp::Host(hm_nsobject_is_kind_of_class),
     );
+    objc.add_instance_method(
+        "NSObject",
+        "isMemberOfClass:",
+        MethodImp::Host(hm_nsobject_is_member_of_class),
+    );
+    objc.add_instance_method(
+        "NSObject",
+        "methodForSelector:",
+        MethodImp::Host(hm_nsobject_method_for_selector),
+    );
+    objc.add_class_method(
+        "NSObject",
+        "methodForSelector:",
+        MethodImp::Host(hm_nsobject_method_for_selector),
+    );
     objc.add_instance_method("NSObject", "retain", MethodImp::Host(hm_nsobject_self));
     objc.add_instance_method("NSObject", "release", MethodImp::Host(hm_nsobject_self));
     objc.add_instance_method("NSObject", "autorelease", MethodImp::Host(hm_nsobject_self));
@@ -4279,6 +4407,37 @@ mod notif_tests {
             "postNotificationName:object:",
         );
         assert_eq!(PINGED_B.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn uikit_class_hierarchy_resolves_inherited_selectors() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+        let objc = &crate::state(&mut env).objc;
+        assert_eq!(
+            objc.classes["UINavigationController"].superclass.as_deref(),
+            Some("UIViewController")
+        );
+        assert_eq!(
+            objc.classes["UIViewController"].superclass.as_deref(),
+            Some("UIResponder")
+        );
+        assert_eq!(
+            objc.classes["UIButton"].superclass.as_deref(),
+            Some("UIControl")
+        );
+        // -view lives on UIViewController; a UINavigationController subclass
+        // reaches it through the superclass chain.
+        assert!(objc.lookup_method("UINavigationController", "view", false).is_some());
+        assert!(
+            objc.lookup_method("UINavigationController", "viewWillAppear:", false)
+                .is_some()
+        );
+        assert_eq!(
+            objc.classes["UIView"].superclass.as_deref(),
+            Some("UIResponder")
+        );
     }
 }
 

@@ -585,6 +585,34 @@ fn hm_nsarray_object_at(env: &mut Environment, regs: &mut Regs, recv: GuestUSize
     regs.set_ret_int(val);
 }
 
+/// `-enumerateObjectsUsingBlock:` /
+/// `-enumerateObjectsWithOptions:usingBlock:`. Block signature is
+/// `(id object, NSUInteger idx, BOOL *stop)`.
+fn hm_nsarray_enumerate(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let block = if sel.contains("options") {
+        regs.x[3]
+    } else {
+        regs.x[2]
+    };
+    let items: Vec<GuestUSize> = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .map(|o| o.array_val.clone())
+        .unwrap_or_default();
+    let stop = guest_malloc(8).to_bits();
+    if stop != 0 {
+        unsafe { crate::guest_zero(stop, 8) };
+    }
+    for (idx, item) in items.iter().enumerate() {
+        crate::objc::invoke_block_with_args(env, block, &[*item, idx as GuestUSize, stop]);
+        if stop != 0 && unsafe { guest_read_u64(stop) } != 0 {
+            break;
+        }
+    }
+    regs.set_ret_int(0);
+}
+
 fn hm_nsarray_add(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let item = regs.x[2];
     if item != 0 {
@@ -592,6 +620,140 @@ fn hm_nsarray_add(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel
             o.array_val.push(item);
         }
     }
+    regs.set_ret_int(0);
+}
+
+/// Factories for the weak/pointer container classes: class methods allocate an
+/// empty instance of the named class, `init` returns the receiver.
+fn hm_nsmaptable_new(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let obj = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSMapTable")
+    };
+    regs.set_ret_int(obj);
+}
+
+fn hm_nshashtable_new(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let obj = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSHashTable")
+    };
+    regs.set_ret_int(obj);
+}
+
+fn hm_nspointerarray_new(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let obj = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSPointerArray")
+    };
+    regs.set_ret_int(obj);
+}
+
+/// `+[NSBlockOperation blockOperationWithBlock:]` — keep the block on the
+/// operation; HLE's main-queue drain runs it when the operation is added to an
+/// `NSOperationQueue` or started directly.
+fn hm_nsblockoperation_new(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let block = regs.x[2];
+    let op = crate::state(env).objc.alloc_object("NSBlockOperation");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&op) {
+        o.props.insert("block".to_string(), block);
+    }
+    regs.set_ret_int(op);
+}
+
+fn hm_nsblockoperation_add_execution_block(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
+    let block = regs.x[2];
+    if block != 0 {
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.array_val.push(block);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+/// Enqueue an operation's block(s) on the HLE main queue (the same drain that
+/// `dispatch_async` uses).
+fn schedule_operation(env: &mut Environment, op: GuestUSize) {
+    let (block, extra) = crate::state(env)
+        .objc
+        .objects
+        .get(&op)
+        .map(|o| {
+            (
+                o.props.get("block").copied().unwrap_or(0),
+                o.array_val.clone(),
+            )
+        })
+        .unwrap_or((0, Vec::new()));
+    let main = crate::state(env).dispatch.main_queue_ptr;
+    for b in std::iter::once(block).chain(extra.into_iter()) {
+        if b >= 0x10000 {
+            let mut regs = Regs::new();
+            regs.x[0] = main;
+            regs.x[1] = b;
+            crate::dispatch_pthread::s_dispatch_async(env, &mut regs);
+        }
+    }
+}
+
+/// `-[NSBlockOperation start]` / `-main` (run the operation's blocks).
+fn hm_nsoperation_start(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    schedule_operation(env, recv);
+    regs.set_ret_int(0);
+}
+
+/// `-[NSOperationQueue addOperation:]` — schedule the operation's block.
+fn hm_nsoperationqueue_add_operation(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let op = regs.x[2];
+    if op != 0 {
+        schedule_operation(env, op);
+    }
+    regs.set_ret_int(0);
+}
+
+/// `-[NSOperationQueue addOperationWithBlock:]` — schedule the block.
+fn hm_nsoperationqueue_add_block(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let block = regs.x[2];
+    if block >= 0x10000 {
+        let mut r = Regs::new();
+        r.x[0] = crate::state(env).dispatch.main_queue_ptr;
+        r.x[1] = block;
+        crate::dispatch_pthread::s_dispatch_async(env, &mut r);
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_nsoperationqueue_singleton(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let q = crate::state(env)
+        .objc
+        .get_or_alloc_singleton("NSOperationQueue");
+    regs.set_ret_int(q);
+}
+
+fn hm_nsobject_noop(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     regs.set_ret_int(0);
 }
 
@@ -697,7 +859,7 @@ fn hm_nsarray_remove(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, s
             o.array_val.clear();
         } else if sel == "removeLastObject" {
             o.array_val.pop();
-        } else if sel == "removeObjectAtIndex:" {
+        } else if sel == "removeObjectAtIndex:" || sel == "removePointerAtIndex:" {
             let idx = arg as usize;
             if idx < o.array_val.len() {
                 o.array_val.remove(idx);
@@ -2008,6 +2170,37 @@ fn hm_nsprocessinfo_mem(env: &mut Environment, regs: &mut Regs, _recv: GuestUSiz
     regs.set_ret_int(env.settings.ram_limit_mb as u64 * 1024 * 1024);
 }
 
+/// `-[NSProcessInfo environment]` — the environment dictionary the app can
+/// read (standard keys only; tests/anti-debug variables are not exposed).
+fn hm_nsprocessinfo_environment(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let dict = crate::state(env).objc.alloc_object("NSMutableDictionary");
+    let home = env.sandbox_root.display().to_string();
+    let tmpdir = env.sandbox_root.join("tmp").display().to_string();
+    let entries = [
+        ("HOME", home.as_str()),
+        ("TMPDIR", tmpdir.as_str()),
+        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+        ("USER", "mobile"),
+        ("LOGNAME", "mobile"),
+        ("LANG", "en_US.UTF-8"),
+    ];
+    for (key_text, value_text) in entries {
+        let key_ptr = crate::state(env).objc.alloc_nsstring(key_text);
+        let value_ptr = crate::state(env).objc.alloc_nsstring(value_text);
+        let key = crate::state(env).objc.dict_key(key_ptr);
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&dict) {
+            o.dict_val.insert(key.clone(), value_ptr);
+            o.dict_key_obj.insert(key, key_ptr);
+        }
+    }
+    regs.set_ret_int(dict);
+}
+
 fn hm_nsurl_file(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let path_ns = regs.x[2];
     let url = crate::state(env).objc.alloc_object("NSURL");
@@ -2397,6 +2590,20 @@ pub fn s_CFRunLoopRunInMode(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(1);
 }
 
+/// `CFRunLoopObserverCreateWithHandler(allocator, activities, repeats, order,
+/// block)` — HLE's run loop is not a real loop, so the observer is an inert
+/// object carrying the handler block (`CFRunLoopAddObserver` already accepts
+/// and ignores any pointer).
+pub fn s_CFRunLoopObserverCreateWithHandler(env: &mut Environment, regs: &mut Regs) {
+    let observer = crate::state(env).objc.alloc_object("CFRunLoopObserver");
+    if observer != 0 {
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&observer) {
+            o.props.insert("handler".to_string(), regs.x[4]);
+        }
+    }
+    regs.set_ret_int(observer);
+}
+
 pub fn s_NSSetUncaughtExceptionHandler(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
@@ -2514,6 +2721,69 @@ fn hm_nsstring_has_suffix(env: &mut Environment, regs: &mut Regs, recv: GuestUSi
         .read_nsstring(other)
         .unwrap_or_default();
     regs.set_ret_int((!b.is_empty() && a.ends_with(&b)) as u64);
+}
+
+fn hm_nsstring_contains(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let other = regs.x[2];
+    let a = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let b = crate::state(env)
+        .objc
+        .read_nsstring(other)
+        .unwrap_or_default();
+    regs.set_ret_int((!b.is_empty() && a.contains(&b)) as u64);
+}
+
+/// Legacy `-stringByAddingPercentEscapesUsingEncoding:`. Keeps the RFC 3986
+/// reserved characters that are legal in a URL and escapes everything else
+/// (space -> %20, non-ASCII UTF-8 bytes, '%').
+fn hm_nsstring_percent_escape(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
+    let text = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let mut out = String::with_capacity(text.len());
+    for &byte in text.as_bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b':'
+                    | b'/'
+                    | b'?'
+                    | b'#'
+                    | b'['
+                    | b']'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let ns = crate::state(env).objc.alloc_nsstring(&out);
+    regs.set_ret_int(ns);
 }
 
 fn hm_nsstring_lowercase(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
@@ -4154,6 +4424,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFRunLoopStop", s_CFRelease),
         ("CFRunLoopTimerCreate", s_CFRunLoopGetMain),
         ("CFRunLoopObserverCreate", s_CFRunLoopGetMain),
+        (
+            "CFRunLoopObserverCreateWithHandler",
+            s_CFRunLoopObserverCreateWithHandler,
+        ),
         ("CFUUIDCreate", s_CFUUIDCreate),
         ("CFUUIDCreateWithBytes", s_CFUUIDCreate),
         ("CFUUIDCreateFromUUIDBytes", s_CFUUIDCreateFromUUIDBytes),
@@ -4466,6 +4740,16 @@ pub fn init(env: &mut Environment) {
         objc.add_instance_method(cls, "hasSuffix:", MethodImp::Host(hm_nsstring_has_suffix));
         objc.add_instance_method(
             cls,
+            "containsString:",
+            MethodImp::Host(hm_nsstring_contains),
+        );
+        objc.add_instance_method(
+            cls,
+            "stringByAddingPercentEscapesUsingEncoding:",
+            MethodImp::Host(hm_nsstring_percent_escape),
+        );
+        objc.add_instance_method(
+            cls,
             "lowercaseString",
             MethodImp::Host(hm_nsstring_lowercase),
         );
@@ -4746,6 +5030,12 @@ pub fn init(env: &mut Environment) {
         }
         objc.add_instance_method(cls, "indexOfObject:", MethodImp::Host(hm_nsarray_index_of));
         objc.add_instance_method(cls, "addObject:", MethodImp::Host(hm_nsarray_add));
+        for sel in [
+            "enumerateObjectsUsingBlock:",
+            "enumerateObjectsWithOptions:usingBlock:",
+        ] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsarray_enumerate));
+        }
         for sel in [
             "removeObject:",
             "removeObjectAtIndex:",
@@ -5975,6 +6265,166 @@ fn hm_nsstring_size_with_font(env: &mut Environment, regs: &mut Regs, recv: Gues
         );
     }
 
+    // ---- weak/pointer containers (NSMapTable / NSHashTable / NSPointerArray) ----
+    // Their storage reuses the NSDictionary / NSArray object fields: frameworks
+    // (KVO, GTM, ReactiveCocoa, ...) use them as opaque key/value and pointer
+    // containers. Weakness is not modelled (entries keep strong pointers).
+    for sel in [
+        "strongToWeakObjectsMapTable",
+        "weakToWeakObjectsMapTable",
+        "strongToStrongObjectsMapTable",
+        "weakToStrongObjectsMapTable",
+    ] {
+        objc.add_class_method("NSMapTable", sel, MethodImp::Host(hm_nsmaptable_new));
+    }
+    objc.add_instance_method("NSMapTable", "init", MethodImp::Host(hm_nsmaptable_new));
+    objc.add_instance_method(
+        "NSMapTable",
+        "initWithKeyOptions:valueOptions:capacity:",
+        MethodImp::Host(hm_nsmaptable_new),
+    );
+    objc.add_class_method(
+        "NSMapTable",
+        "mapTableWithKeyOptions:valueOptions:",
+        MethodImp::Host(hm_nsmaptable_new),
+    );
+    objc.add_instance_method(
+        "NSMapTable",
+        "setObject:forKey:",
+        MethodImp::Host(hm_nsdict_set_object),
+    );
+    objc.add_instance_method(
+        "NSMapTable",
+        "objectForKey:",
+        MethodImp::Host(hm_nsdict_object_for_key),
+    );
+    for sel in ["removeObjectForKey:", "removeAllObjects", "removeObject:"] {
+        objc.add_instance_method("NSMapTable", sel, MethodImp::Host(hm_nsdict_remove));
+    }
+    objc.add_instance_method("NSMapTable", "count", MethodImp::Host(hm_nsdict_count));
+    for sel in ["keyEnumerator", "objectEnumerator"] {
+        objc.add_instance_method("NSMapTable", sel, MethodImp::Host(hm_object_enumerator));
+    }
+    for sel in ["allKeys", "allValues"] {
+        objc.add_instance_method(
+            "NSMapTable",
+            sel,
+            MethodImp::Host(hm_nsdict_all_keys_values),
+        );
+    }
+    objc.add_class_method(
+        "NSHashTable",
+        "weakObjectsHashTable",
+        MethodImp::Host(hm_nshashtable_new),
+    );
+    for sel in ["hashTableWithOptions:", "hashTableWithWeakObjects"] {
+        objc.add_class_method("NSHashTable", sel, MethodImp::Host(hm_nshashtable_new));
+    }
+    objc.add_instance_method("NSHashTable", "init", MethodImp::Host(hm_nshashtable_new));
+    for sel in ["addObject:", "insertObject:"] {
+        objc.add_instance_method("NSHashTable", sel, MethodImp::Host(hm_nsarray_add));
+    }
+    for sel in ["removeObject:", "removeAllObjects"] {
+        objc.add_instance_method("NSHashTable", sel, MethodImp::Host(hm_nsarray_remove));
+    }
+    for sel in ["containsObject:", "member:"] {
+        objc.add_instance_method("NSHashTable", sel, MethodImp::Host(hm_nsarray_contains));
+    }
+    objc.add_instance_method("NSHashTable", "count", MethodImp::Host(hm_nsarray_count));
+    objc.add_instance_method(
+        "NSHashTable",
+        "allObjects",
+        MethodImp::Host(hm_nsarray_all_objects),
+    );
+    objc.add_instance_method(
+        "NSHashTable",
+        "anyObject",
+        MethodImp::Host(hm_nsarray_first_last),
+    );
+    for sel in ["weakObjectsPointerArray", "strongObjectsPointerArray"] {
+        objc.add_class_method(
+            "NSPointerArray",
+            sel,
+            MethodImp::Host(hm_nspointerarray_new),
+        );
+    }
+    for sel in ["pointerArrayWithOptions:", "pointerArrayWithWeakObjects"] {
+        objc.add_class_method(
+            "NSPointerArray",
+            sel,
+            MethodImp::Host(hm_nspointerarray_new),
+        );
+    }
+    objc.add_instance_method(
+        "NSPointerArray",
+        "init",
+        MethodImp::Host(hm_nspointerarray_new),
+    );
+    objc.add_instance_method(
+        "NSPointerArray",
+        "addPointer:",
+        MethodImp::Host(hm_nsarray_add),
+    );
+    objc.add_instance_method(
+        "NSPointerArray",
+        "pointerAtIndex:",
+        MethodImp::Host(hm_nsarray_object_at),
+    );
+    objc.add_instance_method("NSPointerArray", "count", MethodImp::Host(hm_nsarray_count));
+    for sel in ["removePointerAtIndex:", "removeAllObjects"] {
+        objc.add_instance_method("NSPointerArray", sel, MethodImp::Host(hm_nsarray_remove));
+    }
+
+    // ---- NSOperation / NSOperationQueue (block-based operations) ----
+    objc.add_class_method(
+        "NSBlockOperation",
+        "blockOperationWithBlock:",
+        MethodImp::Host(hm_nsblockoperation_new),
+    );
+    objc.add_instance_method(
+        "NSBlockOperation",
+        "addExecutionBlock:",
+        MethodImp::Host(hm_nsblockoperation_add_execution_block),
+    );
+    for sel in ["start", "main"] {
+        objc.add_instance_method(
+            "NSBlockOperation",
+            sel,
+            MethodImp::Host(hm_nsoperation_start),
+        );
+        objc.add_instance_method("NSOperation", sel, MethodImp::Host(hm_nsoperation_start));
+    }
+    objc.add_instance_method(
+        "NSOperation",
+        "addExecutionBlock:",
+        MethodImp::Host(hm_nsblockoperation_add_execution_block),
+    );
+    for sel in ["mainQueue", "currentQueue"] {
+        objc.add_class_method(
+            "NSOperationQueue",
+            sel,
+            MethodImp::Host(hm_nsoperationqueue_singleton),
+        );
+    }
+    objc.add_instance_method(
+        "NSOperationQueue",
+        "addOperation:",
+        MethodImp::Host(hm_nsoperationqueue_add_operation),
+    );
+    objc.add_instance_method(
+        "NSOperationQueue",
+        "addOperationWithBlock:",
+        MethodImp::Host(hm_nsoperationqueue_add_block),
+    );
+    for sel in [
+        "waitUntilAllOperationsAreFinished",
+        "cancelAllOperations",
+        "setSuspended:",
+        "setMaxConcurrentOperationCount:",
+    ] {
+        objc.add_instance_method("NSOperationQueue", sel, MethodImp::Host(hm_nsobject_noop));
+    }
+
     // NSNumber
     objc.add_class_method(
         "NSNumber",
@@ -6341,6 +6791,11 @@ fn hm_nsstring_size_with_font(env: &mut Environment, regs: &mut Regs, recv: Gues
         "NSProcessInfo",
         "operatingSystemVersion",
         MethodImp::Host(hm_nsprocessinfo_osver),
+    );
+    objc.add_instance_method(
+        "NSProcessInfo",
+        "environment",
+        MethodImp::Host(hm_nsprocessinfo_environment),
     );
     objc.add_instance_method(
         "NSProcessInfo",
@@ -6925,5 +7380,50 @@ mod nsuserdefaults_tests {
         let mut out = Vec::new();
         assert!(json_write(&mut env, arr, &mut out, false, 0));
         assert_eq!(out, b"[5]");
+    }
+}
+
+#[cfg(test)]
+mod missing_selector_batch_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    #[test]
+    fn newly_implemented_selectors_are_registered() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+        let objc = &crate::state(&mut env).objc;
+        for (cls, sel, is_class) in [
+            ("NSString", "containsString:", false),
+            (
+                "NSString",
+                "stringByAddingPercentEscapesUsingEncoding:",
+                false,
+            ),
+            ("NSProcessInfo", "environment", false),
+            ("NSMutableArray", "enumerateObjectsUsingBlock:", false),
+            (
+                "NSMutableArray",
+                "enumerateObjectsWithOptions:usingBlock:",
+                false,
+            ),
+            ("NSMapTable", "setObject:forKey:", false),
+            ("NSMapTable", "objectForKey:", false),
+            ("NSMapTable", "strongToWeakObjectsMapTable", true),
+            ("NSHashTable", "addObject:", false),
+            ("NSHashTable", "weakObjectsHashTable", true),
+            ("NSPointerArray", "addPointer:", false),
+            ("NSPointerArray", "weakObjectsPointerArray", true),
+            ("NSBlockOperation", "blockOperationWithBlock:", true),
+            ("NSOperationQueue", "addOperation:", false),
+            ("NSOperationQueue", "addOperationWithBlock:", false),
+            ("NSOperationQueue", "mainQueue", true),
+        ] {
+            assert!(
+                objc.lookup_method(cls, sel, is_class).is_some(),
+                "{cls} {sel} must resolve"
+            );
+        }
     }
 }

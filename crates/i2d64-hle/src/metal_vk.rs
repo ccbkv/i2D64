@@ -3644,6 +3644,12 @@ fn hm_uiapp_shared(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _s
     regs.set_ret_int(a);
 }
 
+/// `-[UIApplication keyWindow]` — the window the app (or UIApplicationMain's
+/// fallback) made key via `-makeKeyWindow` / `-makeKeyAndVisible`.
+fn hm_uiapp_key_window(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(crate::state(env).graphics.key_window);
+}
+
 fn hm_uiapp_status_bar_orientation(
     _env: &mut Environment,
     regs: &mut Regs,
@@ -8019,7 +8025,9 @@ pub fn init(env: &mut Environment) {
         "CMDeviceMotion",
     ];
     for c in classes {
-        let cls = crate::state(env).objc.ensure_class(c, Some("NSObject"));
+        let cls = crate::state(env)
+            .objc
+            .ensure_class(c, Some(crate::objc::builtin_superclass(c)));
         let meta = crate::state(env).objc.classes.get(c).unwrap().metaclass_ptr;
         env.register_hle_variable(&format!("_OBJC_CLASS_$_{c}"), cls);
         env.register_hle_variable(&format!("_OBJC_METACLASS_$_{c}"), meta);
@@ -8434,6 +8442,11 @@ pub fn init(env: &mut Environment) {
         "UIApplication",
         "statusBarOrientation",
         MethodImp::Host(hm_uiapp_status_bar_orientation),
+    );
+    objc.add_instance_method(
+        "UIApplication",
+        "keyWindow",
+        MethodImp::Host(hm_uiapp_key_window),
     );
     objc.add_instance_method(
         "UIApplication",
