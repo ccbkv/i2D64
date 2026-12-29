@@ -1,3 +1,41 @@
+## Round 73 — `Dictionary._unconditionallyBridgeFromObjectiveC` (NSDictionary -> Swift.Dictionary)
+
+The auto-stub-off run stopped on the first missing symbol of the
+`-[AppStateManager init]` path:
+`missing:_$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ`
+at `bili-universal+0x503833c` — `ProcessInfo.processInfo.environment`
+(`[String: String]`) built from the HLE `NSProcessInfo` environment dictionary.
+Implemented:
+
+- **Dictionary bridge**: reads the HLE `NSDictionary`, bridges `NSString`
+  keys/values to Swift Strings and builds the native Swift 5.9
+  `Dictionary<String, String>` storage the app's inlined `_NativeDictionary`
+  lookups read — count at +0x10, scale (u8) at +0x20, hash seed at +0x28,
+  keys at +0x30, values at +0x38, inline bucket bitmap at +0x40. The storage
+  gets the HLE Swift object header/refcount (`arc_counts`) so
+  `swift_bridgeObjectRetain` / `swift_bridgeObjectRelease_n` work; buckets
+  are placed with HLE's SipHash (seed 0 stored in the table) and probed
+  linearly like the stdlib. Only `String`/`String` is bridged; other type
+  pairs get an empty dictionary and a one-time warning.
+- **String hashing**: `Swift.String.hash(into:)`
+  (`$sSS4hash4intoys6HasherVz_tF`) appends the UTF-8 bytes to the guest's
+  72-byte `Hasher` using the stdlib `_TailBuffer` layout (a byte-wise
+  generalization of the existing `combine(UInt)`); `Hasher.combine(bytes:)`
+  (`$ss6HasherV7combine5bytesySW_tF`) does the same from a guest buffer.
+  Also registered the Swift 5.9 manglings this app imports next to the older
+  ones HLE already had: `$ss6HasherV8finalizeSiyF` and the four
+  `$ss6HasherV8_combineyys…` overloads (UInt8/16/32/64), all sharing the
+  72-byte state layout. The guest's out-of-line hashing and the bridge's
+  bucket hash therefore agree (test).
+- **String comparison**: `_stringCompareWithSmolCheck(_:_:expecting:)`
+  (used by the inlined dictionary find and by String `==`): content
+  comparison, expecting 0 = equal, 1 = less, 2 = greater.
+- Tests: out-of-line `Hasher`/`String.hash(into:)` hash equals the bridge's
+  bucket hash; a simulated lookup probes count/bitmap/key/value slots;
+  nil source gives an empty dictionary; compare helper equality/less.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt on the new code.
+
 ## Round 72 — BiliBili 8.89.0 log: UIKit class hierarchy + missing-selector batch
 
 First auto-stub run analyzed (`i2d64-log-20261230-014111.txt`): the app booted

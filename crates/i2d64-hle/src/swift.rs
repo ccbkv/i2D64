@@ -271,6 +271,75 @@ pub fn s_hasher_finalize(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(hash);
 }
 
+/// Append raw bytes to a `Hasher` following Swift's `_TailBuffer` layout: the
+/// first word holds up to seven tail bytes (little-endian) plus the running
+/// byte count in its top byte; complete eight-byte words are compressed into
+/// the SipHash state. `combine(_ value: UInt)` is the eight-byte case of this
+/// (`value` in little-endian order).
+fn hasher_append_bytes(state: &mut [u64; 8], buffer: &mut u64, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let count_before = (*buffer >> 56) as u8;
+    let tail_len = (count_before & 7) as usize;
+    let tail = *buffer & 0x00ff_ffff_ffff_ffff;
+    let mut stream = Vec::with_capacity(tail_len + bytes.len());
+    for index in 0..tail_len {
+        stream.push(((tail >> (8 * index)) & 0xff) as u8);
+    }
+    stream.extend_from_slice(bytes);
+    let mut pos = 0usize;
+    while pos + 8 <= stream.len() {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&stream[pos..pos + 8]);
+        compress(state, u64::from_le_bytes(word));
+        pos += 8;
+    }
+    let mut new_tail = 0u64;
+    for (index, byte) in stream[pos..].iter().enumerate() {
+        new_tail |= u64::from(*byte) << (8 * index);
+    }
+    let new_count = count_before.wrapping_add(bytes.len() as u8);
+    *buffer = (new_tail & 0x00ff_ffff_ffff_ffff) | (u64::from(new_count) << 56);
+}
+
+/// Read the guest `Hasher` (72-byte block), append `bytes`, and write it back.
+fn hasher_append_guest_bytes(env: &Environment, hasher: GuestUSize, bytes: &[u8]) -> bool {
+    if !hasher_writable(env, hasher) {
+        return false;
+    }
+    let mut state = [0u64; 8];
+    for (index, word) in state.iter_mut().enumerate() {
+        *word = unsafe { crate::guest_read_u64(hasher + 8 + index as GuestUSize * 8) };
+    }
+    let mut buffer = unsafe { crate::guest_read_u64(hasher) };
+    hasher_append_bytes(&mut state, &mut buffer, bytes);
+    unsafe {
+        crate::guest_write_u64(hasher, buffer);
+        for (index, word) in state.iter().enumerate() {
+            crate::guest_write_u64(hasher + 8 + index as GuestUSize * 8, *word);
+        }
+    }
+    true
+}
+
+/// SipHash of a Swift String at a dictionary hash seed — the same value the
+/// guest gets from `Hasher.init(_seed:)` + `String.hash(into:)` +
+/// `Hasher.finalize()`, computed in HLE so the dictionary bridge can place the
+/// key in its bucket.
+fn swift_string_hash_with_seed(env: &mut Environment, text: &[u8], seed: u64) -> u64 {
+    let execution_seed = crate::state(env).swift.execution_seed;
+    let mut state = hasher_state(execution_seed, Some(seed));
+    let mut buffer = 0u64;
+    hasher_append_bytes(&mut state, &mut buffer, text);
+    compress(&mut state, buffer);
+    state[2] ^= 0xff;
+    for _ in 0..3 {
+        sip_round(&mut state);
+    }
+    state[0] ^ state[1] ^ state[2] ^ state[3]
+}
+
 // Register the Swift stdlib entry points this HLE implements
 // (`pub fn register`, below).
 // ---------------------------------------------------------------------------
@@ -2414,6 +2483,188 @@ pub fn s_swift_string_hash_value(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(hash);
 }
 
+/// `Swift.String.hash(into:)`. With self passed last (Swift's method ABI):
+/// x0 = &Hasher, x1/x2 = the String value. The UTF-8 bytes are appended to the
+/// hasher's `_TailBuffer`/SipHash state, matching `Hasher.combine(bytes:)`.
+pub fn s_swift_string_hash_into(env: &mut Environment, regs: &mut Regs) {
+    let text = swift_string_contents(env, regs.x[1], regs.x[2]).unwrap_or_default();
+    if !hasher_append_guest_bytes(env, regs.x[0], &text) {
+        i2d64_log::log_warn!(
+            "[swift] String.hash(into:) called without a writable hasher ({:#x})",
+            regs.x[0]
+        );
+    }
+}
+
+/// `Hasher.combine(bytes:)`: x0 = &Hasher, x1 = base address, x2 = byte count.
+pub fn s_hasher_combine_bytes(env: &mut Environment, regs: &mut Regs) {
+    let base = regs.x[1];
+    let count = regs.x[2];
+    if count == 0 {
+        return;
+    }
+    if count > (1 << 24) || base < 0x10000 || !env.memory.is_mapped(base, count) {
+        i2d64_log::log_warn!(
+            "[swift] Hasher.combine(bytes:) with an unusable buffer ({base:#x}, {count} bytes)"
+        );
+        return;
+    }
+    let bytes = unsafe { crate::guest_read(base, count as usize) };
+    if !hasher_append_guest_bytes(env, regs.x[0], &bytes) {
+        i2d64_log::log_warn!(
+            "[swift] Hasher.combine(bytes:) called without a writable hasher ({:#x})",
+            regs.x[0]
+        );
+    }
+}
+
+/// `Swift._stringCompareWithSmolCheck(_ lhs: String, _ rhs: String,
+/// expecting: _StringComparisonResult) -> Bool`: x0/x1 = lhs words, x2/x3 =
+/// rhs words, x4 = expected result (0 = equal, 1 = less, 2 = greater).
+pub fn s_swift_string_compare_with_smol_check(env: &mut Environment, regs: &mut Regs) {
+    let lhs = swift_string_contents(env, regs.x[0], regs.x[1]);
+    let rhs = swift_string_contents(env, regs.x[2], regs.x[3]);
+    let expected = (regs.x[4] & 0xff) as u8;
+    let result = match (lhs, rhs) {
+        (Some(a), Some(b)) => {
+            let cmp = if a == b {
+                0
+            } else if a < b {
+                1
+            } else {
+                2
+            };
+            cmp == expected
+        }
+        _ => false,
+    };
+    regs.set_ret_bool(result);
+}
+
+/// `(extension in Foundation): Dictionary._unconditionallyBridgeFromObjectiveC(_ source: NSDictionary?) -> Dictionary<Key, Value>`.
+///
+/// ABI: x0 = NSDictionary? (source), x1 = Key type metadata, x2 = Value type
+/// metadata, x3 = Key's Hashable conformance witness; the result is the
+/// Dictionary's single storage word in x0.
+///
+/// The bridge builds the native Swift 5.9 dictionary storage that the app's
+/// inlined lookups read (count @ +0x10, scale @ +0x20, hash seed @ +0x28,
+/// keys @ +0x30, values @ +0x38, inline bucket bitmap at +0x40). Only
+/// `[String: String]` is bridged (the `ProcessInfo.environment` case used by
+/// BiliBili); other type pairs get an empty dictionary and a one-time warning.
+pub fn s_swift_dictionary_bridge_from_nsdictionary(env: &mut Environment, regs: &mut Regs) {
+    let source = regs.x[0];
+    let string_valued = matches!(
+        swift_primitive_for_metadata(env, regs.x[1]),
+        Some(SwiftPrimitive::String)
+    ) && matches!(
+        swift_primitive_for_metadata(env, regs.x[2]),
+        Some(SwiftPrimitive::String)
+    );
+    if !string_valued {
+        i2d64_log::log_once!(
+            "[swift] Dictionary._unconditionallyBridgeFromObjectiveC: only String/String is bridged; returning an empty dictionary"
+        );
+        regs.set_ret_int(build_swift_string_dictionary(env, &[]));
+        return;
+    }
+    let pairs: Vec<(String, GuestUSize)> = if source != 0 {
+        crate::state(env)
+            .objc
+            .objects
+            .get(&source)
+            .map(|o| o.dict_val.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(pairs.len());
+    for (key_text, value_obj) in pairs {
+        let value_text = crate::state(env)
+            .objc
+            .read_nsstring(value_obj)
+            .unwrap_or_default();
+        entries.push((key_text.into_bytes(), value_text.into_bytes()));
+    }
+    regs.set_ret_int(build_swift_string_dictionary(env, &entries));
+}
+
+/// Build a native Swift 5.9 `Dictionary<String, String>` storage from key/
+/// value UTF-8 texts. Buckets are placed with the same SipHash the guest
+/// computes (hash seed 0, stored at +0x28), so inlined `_NativeDictionary`
+/// lookups find the keys.
+fn build_swift_string_dictionary(
+    env: &mut Environment,
+    entries: &[(Vec<u8>, Vec<u8>)],
+) -> GuestUSize {
+    let count = entries.len();
+    let mut scale: u8 = 1;
+    while (1usize << scale) < count.saturating_mul(2).max(2) {
+        scale += 1;
+    }
+    let bucket_count = 1usize << scale;
+    let mask = bucket_count - 1;
+    let bitmap_words = bucket_count.div_ceil(64).max(1);
+    let storage = i2d64_core::memory::guest_malloc((0x40 + bitmap_words * 8) as u64).to_bits();
+    let keys = i2d64_core::memory::guest_malloc((bucket_count * 16) as u64).to_bits();
+    let values = i2d64_core::memory::guest_malloc((bucket_count * 16) as u64).to_bits();
+    if storage == 0 || keys == 0 || values == 0 {
+        return 0;
+    }
+    unsafe {
+        crate::guest_zero(storage, 0x40 + bitmap_words * 8);
+        crate::guest_zero(keys, bucket_count * 16);
+        crate::guest_zero(values, bucket_count * 16);
+        // Swift object header (HLE refcount convention: strong/unowned at +8).
+        crate::guest_write_u64(storage, dummy_for(b"__DictionaryStorage"));
+        crate::guest_write_u64(storage + 8, 0x0000_0001_0000_0001);
+        crate::guest_write_u64(storage + 0x10, count as u64);
+        crate::guest_write_u64(storage + 0x18, 0);
+        crate::guest_write(storage + 0x20, &[scale]);
+        crate::guest_write_u64(storage + 0x28, 0); // hash seed
+        crate::guest_write_u64(storage + 0x30, keys);
+        crate::guest_write_u64(storage + 0x38, values);
+    }
+    arc_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(storage, (1, 1));
+    for (key, value) in entries {
+        let Some(key_words) = swift_string_words(key) else {
+            continue;
+        };
+        let Some(value_words) = swift_string_words(value) else {
+            continue;
+        };
+        let hash = swift_string_hash_with_seed(env, key, 0);
+        let mut bucket = (hash as usize) & mask;
+        let start = bucket;
+        loop {
+            let word =
+                unsafe { crate::guest_read_u64(storage + 0x40 + (bucket / 64) as GuestUSize * 8) };
+            if (word >> (bucket % 64)) & 1 == 0 {
+                break;
+            }
+            bucket = (bucket + 1) & mask;
+            if bucket == start {
+                break;
+            }
+        }
+        unsafe {
+            let key_slot = keys + (bucket * 16) as GuestUSize;
+            let value_slot = values + (bucket * 16) as GuestUSize;
+            crate::guest_write_u64(key_slot, key_words[0]);
+            crate::guest_write_u64(key_slot + 8, key_words[1]);
+            crate::guest_write_u64(value_slot, value_words[0]);
+            crate::guest_write_u64(value_slot + 8, value_words[1]);
+            let word_ptr = storage + 0x40 + (bucket / 64) as GuestUSize * 8;
+            let old = crate::guest_read_u64(word_ptr);
+            crate::guest_write_u64(word_ptr, old | (1u64 << (bucket % 64)));
+        }
+    }
+    storage
+}
+
 /// `Swift.CommandLine.argc` — the emulated process has one argument
 /// ("bili-universal").
 pub fn s_swift_commandline_argc(_env: &mut Environment, regs: &mut Regs) {
@@ -2582,6 +2833,27 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     // `(extension in Swift): Swift.Hasher.combine(Swift.UInt) -> ()`.
     table.push(("$ss6HasherV8_combineyySuF", s_hasher_combine));
     table.push(("$ss6HasherV9_finalizeSiyF", s_hasher_finalize));
+    // Swift 5.9+ manglings of the same Hasher entry points (this app imports
+    // both forms across its modules).
+    table.push(("$ss6HasherV8finalizeSiyF", s_hasher_finalize));
+    for sel in [
+        "$ss6HasherV8_combineyys6UInt64VF",
+        "$ss6HasherV8_combineyys6UInt32VF",
+        "$ss6HasherV8_combineyys6UInt16VF",
+        "$ss6HasherV8_combineyys5UInt8VF",
+    ] {
+        table.push((sel, s_hasher_combine));
+    }
+    table.push(("$ss6HasherV7combine5bytesySW_tF", s_hasher_combine_bytes));
+    table.push(("$sSS4hash4intoys6HasherVz_tF", s_swift_string_hash_into));
+    table.push((
+        "$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF",
+        s_swift_string_compare_with_smol_check,
+    ));
+    table.push((
+        "$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ",
+        s_swift_dictionary_bridge_from_nsdictionary,
+    ));
     // `(extension in Foundation): Swift.StringProtocol.components<A where
     // A: Swift.StringProtocol>(separatedBy: A) -> [Swift.String]`.
     table.push((
@@ -3955,5 +4227,150 @@ mod tests {
         .unwrap();
         assert_eq!(text, "v=6699%");
         assert_ne!(hash, 0);
+    }
+
+    #[test]
+    fn string_hash_into_matches_the_dictionary_bridge_hashing() {
+        let mut env = Environment::new(Settings::default());
+        let hasher = i2d64_core::memory::guest_malloc(HASHER_SIZE).to_bits();
+        let mut regs = Regs::new();
+        regs.x[8] = hasher;
+        regs.x[0] = 0; // dictionary seed
+        s_hasher_init_seed(&mut env, &mut regs);
+        let words = swift_string_words(b"HOME").unwrap();
+        let mut regs = Regs::new();
+        regs.x[0] = hasher;
+        regs.x[1] = words[0];
+        regs.x[2] = words[1];
+        s_swift_string_hash_into(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[0] = hasher;
+        s_hasher_finalize(&mut env, &mut regs);
+        let guest_hash = regs.x[0];
+        assert_eq!(
+            guest_hash,
+            swift_string_hash_with_seed(&mut env, b"HOME", 0),
+            "the guest's out-of-line hashing and the bridge's bucket hash must agree"
+        );
+    }
+
+    #[test]
+    fn dictionary_bridge_builds_a_lookup_table_the_guest_can_probe() {
+        let mut env = Environment::new(Settings::default());
+        let dict = crate::state(&mut env)
+            .objc
+            .alloc_object("NSMutableDictionary");
+        for (key, value) in [("HOME", "/home/mobile"), ("PATH", "/usr/bin:/bin")] {
+            let key_ptr = crate::state(&mut env).objc.alloc_nsstring(key);
+            let value_ptr = crate::state(&mut env).objc.alloc_nsstring(value);
+            if let Some(o) = crate::state(&mut env).objc.objects.get_mut(&dict) {
+                o.dict_val.insert(key.to_string(), value_ptr);
+                o.dict_key_obj.insert(key.to_string(), key_ptr);
+            }
+        }
+        let string_meta = dummy_for(b"SS");
+        let mut regs = Regs::new();
+        regs.x[0] = dict;
+        regs.x[1] = string_meta;
+        regs.x[2] = string_meta;
+        s_swift_dictionary_bridge_from_nsdictionary(&mut env, &mut regs);
+        let storage = regs.x[0];
+        assert_ne!(storage, 0, "bridge must return a dictionary storage pointer");
+        assert_eq!(
+            unsafe { crate::guest_read_u64(storage + 0x10) },
+            2,
+            "count at +0x10"
+        );
+
+        // Probe the table the way the guest's inlined lookup does: hash the
+        // key with the stored seed, mask by the scale, walk the bitmap, and
+        // compare the key slot.
+        let scale = unsafe { crate::guest_read_u64(storage + 0x20) } & 0xff;
+        let mask = (1u64 << scale) - 1;
+        let hash = swift_string_hash_with_seed(&mut env, b"HOME", 0);
+        let mut bucket = hash & mask;
+        let keys = unsafe { crate::guest_read_u64(storage + 0x30) };
+        let values = unsafe { crate::guest_read_u64(storage + 0x38) };
+        loop {
+            let word = unsafe { crate::guest_read_u64(storage + 0x40 + (bucket / 64) * 8) };
+            assert_ne!(
+                (word >> (bucket % 64)) & 1,
+                0,
+                "HOME's bucket must be occupied"
+            );
+            let key_words = unsafe {
+                (
+                    crate::guest_read_u64(keys + bucket * 16),
+                    crate::guest_read_u64(keys + bucket * 16 + 8),
+                )
+            };
+            let text = String::from_utf8(
+                swift_string_contents(&mut env, key_words.0, key_words.1)
+                    .expect("readable key"),
+            )
+            .unwrap();
+            if text == "HOME" {
+                let value_words = unsafe {
+                    (
+                        crate::guest_read_u64(values + bucket * 16),
+                        crate::guest_read_u64(values + bucket * 16 + 8),
+                    )
+                };
+                let value = String::from_utf8(
+                    swift_string_contents(&mut env, value_words.0, value_words.1)
+                        .expect("readable value"),
+                )
+                .unwrap();
+                assert_eq!(value, "/home/mobile");
+                break;
+            }
+            bucket = (bucket + 1) & mask;
+        }
+
+        // nil source and non-String type pairs yield an empty dictionary.
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        regs.x[1] = string_meta;
+        regs.x[2] = string_meta;
+        s_swift_dictionary_bridge_from_nsdictionary(&mut env, &mut regs);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(regs.x[0] + 0x10) },
+            0,
+            "nil source is an empty dictionary"
+        );
+    }
+
+    #[test]
+    fn string_compare_with_smol_check_matches_content() {
+        let mut env = Environment::new(Settings::default());
+        let a = swift_string_words(b"abc").unwrap();
+        let b = swift_string_words(b"abd").unwrap();
+        let mut regs = Regs::new();
+        regs.x[0] = a[0];
+        regs.x[1] = a[1];
+        regs.x[2] = a[0];
+        regs.x[3] = a[1];
+        regs.x[4] = 0;
+        s_swift_string_compare_with_smol_check(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1, "equal strings match expecting .equal");
+        let mut regs = Regs::new();
+        regs.x[0] = a[0];
+        regs.x[1] = a[1];
+        regs.x[2] = b[0];
+        regs.x[3] = b[1];
+        regs.x[4] = 0;
+        s_swift_string_compare_with_smol_check(&mut env, &mut regs);
+        assert_eq!(
+            regs.x[0], 0,
+            "different strings do not match expecting .equal"
+        );
+        let mut regs = Regs::new();
+        regs.x[0] = a[0];
+        regs.x[1] = a[1];
+        regs.x[2] = b[0];
+        regs.x[3] = b[1];
+        regs.x[4] = 1; // .less
+        s_swift_string_compare_with_smol_check(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1, "abc < abd");
     }
 }

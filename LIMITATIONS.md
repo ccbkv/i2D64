@@ -35,12 +35,11 @@ clearly — nothing silently fakes success (unless the opt-in
   nil (logged once per class+selector, capped at 96 distinct selectors).
   Missing methods observed on BiliBili 8.89.0 that remain gaps:
   NSURLSession/NSURLSessionConfiguration (HLE has no Foundation/CFNetwork
-  networking layer at all), the NSDictionary-to-Swift.Dictionary bridge
-  (`Dictionary._unconditionallyBridgeFromObjectiveC`), and the
-  `GTMSessionFetcherUserDefaultsFactory` class methods (that class is not in
-  the binary's `__objc_classlist`, so the emulator only has an empty synthetic
-  class for it). `NSMapTable`/`NSHashTable`/`NSPointerArray` reuse the
-  dictionary/array object storage with strong references (no weakness), and
+  networking layer at all), and the `GTMSessionFetcherUserDefaultsFactory`
+  class methods (that class is not in the binary's `__objc_classlist`, so the
+  emulator only has an empty synthetic class for it).
+  `NSMapTable`/`NSHashTable`/`NSPointerArray` reuse the dictionary/array object
+  storage with strong references (no weakness), and
   `NSOperationQueue`/`NSBlockOperation` run on the HLE main-queue drain
   rather than a worker scheduler.
 - Availability checks (`_availability_version_check` and the compiler-rt
@@ -151,10 +150,17 @@ clearly — nothing silently fakes success (unless the opt-in
 ## Swift
 
 - The Objective-C -> Swift dictionary bridge
-  (`Dictionary._unconditionallyBridgeFromObjectiveC`) is not implemented; with
-  auto-stub it returns nil and the guest only survives the dereference because
-  of the null-pointer load recovery, so the conversion yields an empty/null
-  dictionary.
+  (`Dictionary._unconditionallyBridgeFromObjectiveC`) handles only
+  `[String: String]` (the `ProcessInfo.environment` case): it builds the
+  native Swift 5.9 `Dictionary<String, String>` storage the app's inlined
+  lookups read (count +0x10, scale +0x20, hash seed +0x28, keys +0x30,
+  values +0x38, inline bucket bitmap +0x40), hashing keys with HLE's SipHash
+  (`String.hash(into:)` appends the UTF-8 bytes through the `_TailBuffer`
+  layout). Other key/value type pairs get an empty dictionary. The
+  dictionary supports inlined count/subscript/equality paths only; generic
+  stdlib `Dictionary` operations (iteration via `_NativeDictionary.makeIterator`,
+  insertion/removal, `Dictionary(_:)` literal init) are still missing
+  symbols.
 - Imported Swift value-type metadata is synthesized from a small layout table
   (`swift_value_layout` in `crates/i2d64-hle/src/swift.rs`) because
   libswiftCore/libswiftFoundation/libswiftDispatch are HLE-backed. Struct/enum
