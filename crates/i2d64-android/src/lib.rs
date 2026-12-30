@@ -1629,6 +1629,18 @@ fn run_game_session(
         .map(|d| d.join("crash.log"))
         .unwrap_or_else(|| std::path::PathBuf::from("crash.log"));
     i2d64_log::install_crash_handlers(&crash_path);
+    // Always leave at least one line behind: the header records the logging
+    // configuration that actually reached this (:game) process, so a session
+    // file is never empty and a mis-applied setting is visible.
+    i2d64_log::force_file_line(&format!(
+        "[INFO] i2d64_android: === i2D64 {} session log: {} (log_level={}, trace_hle={}, verbose={}, auto_stub={}) ===",
+        i2d64_log::VERSION,
+        log_path.display(),
+        settings.log_level,
+        settings.trace_hle_calls,
+        settings.verbose_log,
+        settings.auto_stub
+    ));
     i2d64_log::log_info!(
         "=== i2D64 {} session log: {} ===",
         i2d64_log::VERSION,
@@ -1649,6 +1661,41 @@ fn run_game_session(
         settings.render_width,
         settings.render_height
     );
+    // Periodic progress breadcrumb: a guest that hangs on the splash without
+    // crashing still leaves a trace (stage, guest frames, HLE call counter and
+    // the last few traced calls). Low-volume enough for Logging=On.
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        if !SESSION_RUNNING.load(Ordering::Acquire) {
+            break;
+        }
+        if SESSION_PAUSED.load(Ordering::Relaxed) {
+            continue;
+        }
+        let stage = SESSION_STAGE.load(Ordering::Relaxed);
+        let frames = SESSION_FRAME_PROGRESS.load(Ordering::Relaxed);
+        let presented = SESSION_GUEST_PRESENTED.load(Ordering::Acquire);
+        let calls = i2d64_log::call_count();
+        let mut last = i2d64_log::recent_calls();
+        if last.is_empty() {
+            last = i2d64_log::recent_calls_fast();
+        }
+        let tail: Vec<String> = last
+            .iter()
+            .rev()
+            .take(5)
+            .rev()
+            .map(|c| c.chars().take(160).collect::<String>())
+            .collect();
+        i2d64_log::log_info!(
+            "session heartbeat: stage={stage} frames={frames} guest_presented={presented} hle_calls={calls} last={}",
+            if tail.is_empty() {
+                "(none)".to_string()
+            } else {
+                tail.join(" -> ")
+            }
+        );
+    });
     let app_dir = match i2d64_ipa::ensure_ipa_extracted(&source_path, &extract_root) {
         Ok(dir) => dir,
         Err(e) => {

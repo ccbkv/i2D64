@@ -9,6 +9,7 @@ package org.i2d64;
 final class SessionWatchdog {
     private static final long EXTRACT_TIMEOUT_MS = 300_000L;
     private static final long BOOT_TIMEOUT_MS = 60_000L;
+    private static final long FIRST_FRAME_TIMEOUT_MS = 90_000L;
     private static final long FRAME_TIMEOUT_MS = 15_000L;
     private static final long BUSY_FRAME_TIMEOUT_MS = 120_000L;
 
@@ -57,6 +58,12 @@ final class SessionWatchdog {
         if (!"3".equals(stage)) return null;
         if ("0".equals(fields[2]) && now - activityChangedAt >= BOOT_TIMEOUT_MS) {
             return "Boot timed out after 60 seconds without guest activity or a visible frame.";
+        }
+        // A guest that stays busy (keeps calling into HLE) but never presents
+        // its first frame used to dodge every timeout here and sit on the
+        // splash image forever. Bound that case as well.
+        if ("0".equals(fields[2]) && now - stageStartedAt >= FIRST_FRAME_TIMEOUT_MS) {
+            return "Boot timed out after 90 seconds without the game presenting its first frame.";
         }
         // A scene can keep loading files after the last frame. Give an active
         // guest extra time while bounding the wait for a stuck render loop.

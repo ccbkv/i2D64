@@ -171,9 +171,19 @@ public final class SettingsScreen {
         String logging = prefs.getString("log_mode", "");
         if (logging == null || logging.isEmpty()) {
             // Migrate the old trace/verbose switches.
-            boolean trace = prefs.getBoolean("trace_hle", false);
-            boolean verbose = prefs.getBoolean("verbose_log", false);
-            logging = verbose ? "verbose" : (trace ? "on" : "off");
+            // Fresh settings default to "On" - the same default the Logging
+            // radio displays - and the resolved value is written back so the
+            // game process and the UI always agree. (Previously the UI showed
+            // "On" while a fresh install migrated to "off", which left every
+            // session log empty.)
+            if (prefs.contains("trace_hle") || prefs.contains("verbose_log")) {
+                boolean trace = prefs.getBoolean("trace_hle", false);
+                boolean verbose = prefs.getBoolean("verbose_log", false);
+                logging = verbose ? "verbose" : (trace ? "on" : "off");
+            } else {
+                logging = "on";
+            }
+            prefs.edit().putString("log_mode", logging).commit();
         }
         String lang = effectiveLanguage(c);
         NativeBridge.applySettings(
@@ -429,7 +439,10 @@ public final class SettingsScreen {
         logGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(RadioGroup group, int checkedId) {
-                prefs.edit().putString("log_mode", LOG_KEYS[checkedId - 1]).apply();
+                // commit(): the emulator runs in its own (:game) process and
+                // reads the preference file at startup; a delayed apply() let
+                // it read the previous mode.
+                prefs.edit().putString("log_mode", LOG_KEYS[checkedId - 1]).commit();
                 applyNow(a);
             }
         });
