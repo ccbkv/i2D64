@@ -114,6 +114,9 @@ clearly — nothing silently fakes success (unless the opt-in
   `call_once` initializer. Waits in `pthread_cond_wait` and
   `pthread_mutex_lock` still block without draining because the waiting
   thread may hold the mutex the queued block needs.
+  `dispatch_after`/`dispatch_after_f` blocks wait for their monotonic-ns
+  deadline (from `dispatch_time`/`dispatch_walltime`) and are released by the
+  per-frame `drain_main_queue`, not while the main thread is blocked in a wait.
 - Every guest thread parked in a blocking HLE wait records itself so a watchdog
   report can name it even though a blocked call never completes a normal
   recent-calls entry: crash reports append `<blocked> [tid N] name (pc 0x..)
@@ -184,6 +187,11 @@ clearly — nothing silently fakes success (unless the opt-in
   back to a one-word optional, so optionals of larger value types seen through
   such metadata can be undersized. String/NSString bridging only covers
   content HLE can read through `read_nsstring`.
+- Diagnostics for a non-crashing splash hang: the watchdog now reports after
+  90 s without a guest-presented first frame, and the session log carries a
+  level-independent header plus a 10 s heartbeat
+  (`stage/frames/guest_presented/hle_calls/last`). The heartbeat only lists
+  HLE calls when logging is at least "On" (trace ring enabled).
 - Imported Swift value-type metadata is synthesized from a small layout table
   (`swift_value_layout` in `crates/i2d64-hle/src/swift.rs`) because
   libswiftCore/libswiftFoundation/libswiftDispatch are HLE-backed. Struct/enum

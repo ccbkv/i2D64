@@ -139,6 +139,12 @@ pub struct DispatchPthreadState {
     pub main_queue_ptr: GuestUSize,
     pub global_queue_ptr: GuestUSize,
     pub main_queue_tasks: VecDeque<QueuedBlock>,
+    /// `dispatch_after` blocks waiting for their deadline (monotonic ns from
+    /// `dispatch_time`/`dispatch_walltime`). They move to `main_queue_tasks`
+    /// once due; running them immediately (as before) turns every
+    /// self-rescheduling timer (YYDiskCache's 5 s trim, GTM fetchers, ...)
+    /// into a busy loop.
+    delayed_tasks: Vec<(u64, QueuedBlock)>,
     heap_blocks: HashMap<GuestUSize, HeapBlock>,
     /// `dispatch_set_target_queue` edges: queue -> target queue. Every
     /// async block in this runtime drains on the main queue, so the
@@ -204,6 +210,7 @@ impl DispatchPthreadState {
             main_queue_ptr: 0,
             global_queue_ptr: 0,
             main_queue_tasks: VecDeque::new(),
+            delayed_tasks: Vec::new(),
             heap_blocks: HashMap::new(),
             queue_targets: HashMap::new(),
             queue_labels: HashMap::new(),
@@ -249,10 +256,38 @@ pub fn invoke_objc_block(env: &mut Environment, block_ptr: GuestUSize) {
 
 /// Drain any queued tasks on the main GCD queue (called on each frame tick).
 pub fn drain_main_queue(env: &mut Environment) {
+    release_due_delayed_tasks(env);
     for _ in 0..32 {
         if !drain_one_main_task(env) {
             break;
         }
+    }
+}
+
+/// Move `dispatch_after` tasks whose deadline has passed into the main queue,
+/// in deadline order. Called once per frame by [drain_main_queue].
+fn release_due_delayed_tasks(env: &mut Environment) {
+    let now = monotonic_ns();
+    let mut due: Vec<(u64, QueuedBlock)> = Vec::new();
+    {
+        let state = crate::state(env);
+        let delayed = &mut state.dispatch.delayed_tasks;
+        let mut index = 0;
+        while index < delayed.len() {
+            if delayed[index].0 <= now {
+                due.push(delayed.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+    }
+    if due.is_empty() {
+        return;
+    }
+    due.sort_by_key(|(deadline, _)| *deadline);
+    let state = crate::state(env);
+    for (_, task) in due {
+        state.dispatch.main_queue_tasks.push_back(task);
     }
 }
 
@@ -556,6 +591,19 @@ fn queue_task(env: &mut Environment, _queue: GuestUSize, task: QueuedBlock) {
     crate::state(env).dispatch.main_queue_tasks.push_back(task);
 }
 
+/// Queue a block now, or hold it until the monotonic-ns `when` deadline.
+fn schedule_after(env: &mut Environment, when: GuestUSize, task: QueuedBlock) {
+    if when == u64::MAX {
+        // DISPATCH_TIME_FOREVER: the block never runs.
+        return;
+    }
+    if when <= monotonic_ns() {
+        crate::state(env).dispatch.main_queue_tasks.push_back(task);
+    } else {
+        crate::state(env).dispatch.delayed_tasks.push((when, task));
+    }
+}
+
 pub fn s_dispatch_async_f(env: &mut Environment, regs: &mut Regs) {
     let queue = regs.arg_int(0);
     let ctx = regs.arg_int(1);
@@ -570,22 +618,22 @@ pub fn s_dispatch_async_f(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_dispatch_after(env: &mut Environment, regs: &mut Regs) {
     // `dispatch_after(when, queue, block)`: the queue is x1, the block x2.
-    let queue = regs.arg_int(1);
+    let when = regs.arg_int(0);
     let task = queued_block(env, regs.arg_int(2));
-    queue_task(env, queue, task);
+    schedule_after(env, when, task);
     regs.set_ret_int(0);
 }
 
 pub fn s_dispatch_after_f(env: &mut Environment, regs: &mut Regs) {
     // `dispatch_after_f(when, queue, context, work)`: queue is x1.
-    let queue = regs.arg_int(1);
+    let when = regs.arg_int(0);
     let ctx = regs.arg_int(2);
     let func = regs.arg_int(3);
     let task = QueuedBlock {
         block_or_ctx: ctx,
         func: Some(func),
     };
-    queue_task(env, queue, task);
+    schedule_after(env, when, task);
     regs.set_ret_int(0);
 }
 
@@ -8470,6 +8518,37 @@ mod semaphore_tests {
             |wait| latch.take(wait),
         );
         assert!(acquired, "the queued signal block must run while waiting");
+        assert!(crate::state(&mut env).dispatch.main_queue_tasks.is_empty());
+    }
+
+    #[test]
+    fn dispatch_after_waits_for_its_deadline() {
+        let mut env = env();
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+        let now = monotonic_ns();
+        let mut regs = Regs::new();
+        regs.x[0] = now.wrapping_add(60_000_000_000);
+        regs.x[1] = 0;
+        regs.x[2] = 0; // block (no guest threads: copy_block returns it as-is)
+        s_dispatch_after(&mut env, &mut regs);
+        assert_eq!(
+            crate::state(&mut env).dispatch.delayed_tasks.len(),
+            1,
+            "a future deadline must not enqueue the block immediately"
+        );
+        drain_main_queue(&mut env);
+        assert_eq!(
+            crate::state(&mut env).dispatch.delayed_tasks.len(),
+            1,
+            "not due yet"
+        );
+        // Once due, the block moves to the main queue and is drained. Use a
+        // func below the trampoline range so nothing is invoked.
+        crate::state(&mut env).dispatch.delayed_tasks[0].0 = now.wrapping_sub(1);
+        crate::state(&mut env).dispatch.delayed_tasks[0].1.func = Some(0);
+        drain_main_queue(&mut env);
+        assert!(crate::state(&mut env).dispatch.delayed_tasks.is_empty());
         assert!(crate::state(&mut env).dispatch.main_queue_tasks.is_empty());
     }
 

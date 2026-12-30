@@ -1,3 +1,55 @@
+## Round 79 — `dispatch_after` honors its deadline (splash-hang root cause)
+
+The new 90 s watchdog fired and produced the report: `guest_presented=false`,
+`frames` (the emulator's own splash/present loop) at ~126 fps, but the guest
+main thread was making ~67k HLE calls/s forever. The trace showed a repeating
+`dispatch_time -> dispatch_get_global_queue -> dispatch_after` pattern, and the
+LAST OBJC SENDS were YYDiskCache trimming and GTMSessionFetcher background
+session scanning: both self-reschedule a 5 s timer with `dispatch_after`.
+HLE's `s_dispatch_after` ignored the `when` argument and enqueued the block
+immediately, so every self-rescheduling timer ran in a tight loop, starving
+the app before it could draw its first frame.
+
+- `DispatchPthreadState.delayed_tasks`: `dispatch_after`/`dispatch_after_f`
+  now keep the block until the monotonic-nanosecond deadline
+  (`dispatch_time`/`dispatch_walltime` already return that clock).
+  `drain_main_queue` (once per emulator frame) moves due blocks into the main
+  queue in deadline order; `DISPATCH_TIME_FOREVER` blocks never run.
+- Test: a far-future `dispatch_after` stays pending across a drain and moves
+  to the main queue once its deadline passes.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline`.
+
+## Round 78 — splash-hang diagnostics: watchdog, session log, logging default
+
+The app now runs without missing symbols (auto-stub off too) but stays on the
+launch image; the user kills it with Back. The session log was 0 bytes with
+Logging=On, so there were no diagnostics for the hang. Three fixes:
+
+- **Logging default mismatch** (`SettingsScreen.loadPersisted`): the Logging
+  radio displays "On" when `log_mode` is absent, but the legacy migration
+  turned an absent mode (and absent old `trace_hle`/`verbose_log` switches)
+  into "off". The `:game` process then ran at error level: its session file was
+  created but every INFO line was dropped, leaving 0 bytes. Fresh settings now
+  resolve to "on" (matching the UI) and are committed back; the radio writes
+  with `commit()` (not async `apply()`) because the emulator reads the
+  preference file from its own process at startup.
+- **Watchdog gap** (`SessionWatchdog`): the "no visible frame" timeout only
+  fired when the guest was idle (HLE call count unchanged), and the frame
+  timeouts require the guest to have presented a frame. A guest that stays
+  busy but never presents its first frame dodged every timeout and sat on the
+  splash forever. Added a 90 s first-frame timeout: it now produces the normal
+  report (with LAST HLE CALLS from the trace ring) instead of waiting forever.
+- **Session log never empty / progress breadcrumbs**:
+  `i2d64_log::force_file_line` writes one line regardless of level; the
+  session header now records the effective `log_level`, `trace_hle`, `verbose`
+  and `auto_stub`, so a mis-applied setting is visible in the file. A 10 s
+  heartbeat logs `stage= frames= guest_presented= hle_calls= last=<last traced
+  calls>` so a splash hang leaves evidence even without Verbose.
+- Verified `i2d64-log` with `cargo check -p i2d64-log --target
+  x86_64-unknown-linux-gnu --offline`; Java/Android changes need an APK
+  rebuild.
+
 ## Round 77 — the three symbols from the auto-stub run, and `objc_opt_class`
 
 The auto-stub run (log reached 6 GB because the session was started with
