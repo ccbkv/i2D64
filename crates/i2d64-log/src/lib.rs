@@ -741,6 +741,21 @@ pub fn recent_lines(n: usize) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// Write one line to the session file and the platform log **regardless of**
+/// the configured level. Used for the session header so a quiet (or
+/// mis-applied) log level never leaves the session file empty: an empty
+/// session log used to be indistinguishable from "logging was off".
+pub fn force_file_line(text: &str) {
+    let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(logger) = guard.as_mut() {
+        emit_platform_log(Level::Info, text);
+        if let Some(file) = logger.file.as_mut() {
+            let _ = writeln!(file, "{text}");
+        }
+        push_ring(&mut logger.lines, LOG_RING_CAPACITY, text.to_string());
+    }
+}
+
 /// Record one traced call as raw registers (the hot path). The caller has
 /// already applied the noise filter; no text is built here — arguments are
 /// decoded only when the ring is printed. Identical consecutive calls
