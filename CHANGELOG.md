@@ -1,3 +1,32 @@
+## Round 74 — `_DictionaryStorage.allocate(capacity:)` and the Hasher `self` register
+
+The next stop with auto-stub off was
+`missing:_$ss18_DictionaryStorageC8allocate8capacityAByxq_GSi_tFZ` at
+`bili-universal+0x26870` — a specialized dictionary-literal builder (source
+count at +0x10, 1-byte `UInt8`-style keys and 8-byte object values) that
+allocates a fresh storage and fills it through an inlined byte-key finder.
+
+- **`_DictionaryStorage.allocate(capacity:)`**: class static method, capacity
+  in x0 and the `Self` metatype in x20. Allocates the Swift 5.9 storage header
+  the app's inlined lookups read (count +0x10, scale u8 +0x20, hash seed
+  +0x28, keys +0x30, values +0x38, inline bucket bitmap +0x40), zero-filled,
+  with the HLE Swift refcount entry (`arc_counts`). Scale is chosen so the
+  table has at least four buckets and stays at or below 50% load. The element
+  strides are not stored in the storage (guest code uses compile-time
+  strides), so the keys/values backing arrays are generously sized: 64 bytes
+  per bucket, 32 for capacities over 4096.
+- **Hasher calling convention**: mutating methods of the 72-byte `Hasher`
+  receive `self` indirectly in x20 (swiftself) and the argument in x0, not
+  x0/x1 as HLE assumed. `s_hasher_combine` and `s_hasher_finalize` now use
+  x20 when it is a writable hasher and keep the old form as a fallback. The
+  app's inlined byte-key finder calls `Hasher.combine(UInt)` with x20=&hasher
+  and x0=key; before this fix every hash came out 0.
+- Tests: `allocate(capacity: 2)` header/bitmap/pointer layout, a guest-style
+  byte-key insert + probe using the same hashing, and the x20 Hasher ABI
+  matching the old x0 form.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt on the new code.
+
 ## Round 73 — `Dictionary._unconditionallyBridgeFromObjectiveC` (NSDictionary -> Swift.Dictionary)
 
 The auto-stub-off run stopped on the first missing symbol of the

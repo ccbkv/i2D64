@@ -220,8 +220,14 @@ fn tail_buffer_append(buffer: u64, bytes: u64) -> (u64, u64) {
 
 /// `Hasher.combine(_ value: UInt)` (mutating, so `self` arrives as a pointer).
 pub fn s_hasher_combine(env: &mut Environment, regs: &mut Regs) {
-    let hasher = regs.x[0];
-    let value = regs.arg_int(1);
+    // A mutating method of the 72-byte Hasher receives `self` indirectly in
+    // x20 (swiftself) and its argument in x0. Keep the old "hasher in x0,
+    // value in x1" form as a fallback for callers/tests that use it.
+    let (hasher, value) = if hasher_writable(env, regs.x[20]) {
+        (regs.x[20], regs.x[0])
+    } else {
+        (regs.x[0], regs.arg_int(1))
+    };
     if !hasher_writable(env, hasher) {
         i2d64_log::log_warn!(
             "[swift] Hasher.combine called without a writable hasher ({hasher:#x})"
@@ -249,7 +255,13 @@ pub fn s_hasher_combine(env: &mut Environment, regs: &mut Regs) {
 /// byte count are compressed one last time, the domain-separation byte is
 /// folded in, three more rounds run, and the four state words are xored.
 pub fn s_hasher_finalize(env: &mut Environment, regs: &mut Regs) {
-    let hasher = regs.x[0];
+    // `finalize()` is mutating: self (the 72-byte Hasher) is in x20. Fall
+    // back to x0 for the older calling form.
+    let hasher = if hasher_writable(env, regs.x[20]) {
+        regs.x[20]
+    } else {
+        regs.x[0]
+    };
     if !hasher_writable(env, hasher) {
         i2d64_log::log_warn!(
             "[swift] Hasher.finalize called without a readable hasher ({hasher:#x})"
@@ -2665,6 +2677,60 @@ fn build_swift_string_dictionary(
     storage
 }
 
+/// `Swift._DictionaryStorage.allocate(capacity:)` — a class static method, so
+/// `Self` (the class metatype) arrives in x20 (swiftself) and the capacity in
+/// x0; the new storage object is returned in x0.
+///
+/// The header follows the Swift 5.9 `_DictionaryStorage` layout the app's
+/// inlined lookups read: count +0x10, scale (u8) +0x20, hash seed +0x28, keys
+/// pointer +0x30, values pointer +0x38, inline bucket bitmap at +0x40. The
+/// element strides are not stored anywhere — guest code uses compile-time
+/// strides — so the backing arrays are generously sized (64 bytes per bucket,
+/// 32 for capacities over 4096) and zeroed.
+pub fn s_swift_dictionary_storage_allocate(_env: &mut Environment, regs: &mut Regs) {
+    let capacity = (regs.x[0] as usize).min(1 << 20);
+    let metatype = if regs.x[20] >= 0x10000 {
+        regs.x[20]
+    } else if regs.x[1] >= 0x10000 {
+        regs.x[1]
+    } else {
+        0
+    };
+    let mut scale: u8 = 2;
+    let target = capacity.saturating_mul(2).max(4);
+    while scale < 24 && (1usize << scale) < target {
+        scale += 1;
+    }
+    let bucket_count = 1usize << scale;
+    let bitmap_words = bucket_count.div_ceil(64).max(1);
+    let stride = if capacity > 4096 { 32usize } else { 64usize };
+    let storage = i2d64_core::memory::guest_malloc((0x40 + bitmap_words * 8) as u64).to_bits();
+    let keys = i2d64_core::memory::guest_malloc((bucket_count * stride) as u64).to_bits();
+    let values = i2d64_core::memory::guest_malloc((bucket_count * stride) as u64).to_bits();
+    if storage == 0 || keys == 0 || values == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    unsafe {
+        crate::guest_zero(storage, 0x40 + bitmap_words * 8);
+        crate::guest_zero(keys, bucket_count * stride);
+        crate::guest_zero(values, bucket_count * stride);
+        crate::guest_write_u64(storage, metatype);
+        crate::guest_write_u64(storage + 8, 0x0000_0001_0000_0001);
+        crate::guest_write_u64(storage + 0x10, 0);
+        crate::guest_write_u64(storage + 0x18, 0);
+        crate::guest_write(storage + 0x20, &[scale]);
+        crate::guest_write_u64(storage + 0x28, 0); // hash seed
+        crate::guest_write_u64(storage + 0x30, keys);
+        crate::guest_write_u64(storage + 0x38, values);
+    }
+    arc_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(storage, (1, 1));
+    regs.set_ret_int(storage);
+}
+
 /// `Swift.CommandLine.argc` — the emulated process has one argument
 /// ("bili-universal").
 pub fn s_swift_commandline_argc(_env: &mut Environment, regs: &mut Regs) {
@@ -2853,6 +2919,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push((
         "$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ",
         s_swift_dictionary_bridge_from_nsdictionary,
+    ));
+    table.push((
+        "$ss18_DictionaryStorageC8allocate8capacityAByxq_GSi_tFZ",
+        s_swift_dictionary_storage_allocate,
     ));
     // `(extension in Foundation): Swift.StringProtocol.components<A where
     // A: Swift.StringProtocol>(separatedBy: A) -> [Swift.String]`.
@@ -4372,5 +4442,114 @@ mod tests {
         regs.x[4] = 1; // .less
         s_swift_string_compare_with_smol_check(&mut env, &mut regs);
         assert_eq!(regs.x[0], 1, "abc < abd");
+    }
+
+    #[test]
+    fn hasher_combine_and_finalize_accept_the_swiftself_register() {
+        // Reference result: seeded hasher, one combined 1, finalize.
+        let expected = {
+            let mut env = Environment::new(Settings::default());
+            crate::state(&mut env).swift.execution_seed = (3, 4);
+            let hasher = guest_malloc(HASHER_SIZE).to_bits();
+            let mut regs = Regs::new();
+            regs.x[8] = hasher;
+            regs.x[0] = 0x0f0f;
+            s_hasher_init_seed(&mut env, &mut regs);
+            let mut regs = Regs::new();
+            regs.x[0] = hasher;
+            regs.x[1] = 1;
+            s_hasher_combine(&mut env, &mut regs);
+            let mut regs = Regs::new();
+            regs.x[0] = hasher;
+            s_hasher_finalize(&mut env, &mut regs);
+            regs.x[0]
+        };
+        // Same sequence, but with the real guest convention: hasher in x20,
+        // argument in x0.
+        let mut env = Environment::new(Settings::default());
+        crate::state(&mut env).swift.execution_seed = (3, 4);
+        let hasher = guest_malloc(HASHER_SIZE).to_bits();
+        let mut regs = Regs::new();
+        regs.x[8] = hasher;
+        regs.x[0] = 0x0f0f;
+        s_hasher_init_seed(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[20] = hasher;
+        regs.x[0] = 1;
+        s_hasher_combine(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[20] = hasher;
+        s_hasher_finalize(&mut env, &mut regs);
+        assert_eq!(regs.x[0], expected);
+    }
+
+    #[test]
+    fn dictionary_storage_allocate_capacity_two_is_empty_and_probeable() {
+        let mut env = Environment::new(Settings::default());
+        let meta = dummy_for(b"storage-meta");
+        let mut regs = Regs::new();
+        regs.x[0] = 2; // capacity
+        regs.x[20] = meta; // Self metatype
+        s_swift_dictionary_storage_allocate(&mut env, &mut regs);
+        let storage = regs.x[0];
+        assert_ne!(storage, 0);
+        assert_eq!(unsafe { crate::guest_read_u64(storage) }, meta);
+        assert_eq!(unsafe { crate::guest_read_u64(storage + 0x10) }, 0);
+        assert_eq!(unsafe { crate::guest_read_u64(storage + 0x18) }, 0);
+        let scale = unsafe { crate::guest_read_u64(storage + 0x20) } & 0xff;
+        assert!(scale >= 2, "two entries need at least four buckets");
+        let bucket_count = 1u64 << scale;
+        assert_eq!(unsafe { crate::guest_read_u64(storage + 0x28) }, 0, "seed");
+        assert_ne!(unsafe { crate::guest_read_u64(storage + 0x30) }, 0, "keys");
+        assert_ne!(
+            unsafe { crate::guest_read_u64(storage + 0x38) },
+            0,
+            "values"
+        );
+        for word in 0..bucket_count.div_ceil(64) {
+            assert_eq!(
+                unsafe { crate::guest_read_u64(storage + 0x40 + word * 8) },
+                0,
+                "bitmap starts empty"
+            );
+        }
+
+        // One guest-style byte-key insert, then a probe with the same hash:
+        // Hasher.init(seed: storage.seed) + combine(key) + finalize using the
+        // x20 self register.
+        let hasher = guest_malloc(HASHER_SIZE).to_bits();
+        let mut regs = Regs::new();
+        regs.x[8] = hasher;
+        regs.x[0] = 0;
+        s_hasher_init_seed(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[20] = hasher;
+        regs.x[0] = 0x2a;
+        s_hasher_combine(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[20] = hasher;
+        s_hasher_finalize(&mut env, &mut regs);
+        let hash = regs.x[0];
+        let mask = bucket_count - 1;
+        let bucket = hash & mask;
+        let keys = unsafe { crate::guest_read_u64(storage + 0x30) };
+        let values = unsafe { crate::guest_read_u64(storage + 0x38) };
+        unsafe {
+            crate::guest_write(keys + bucket, &[0x2a]);
+            crate::guest_write_u64(values + bucket * 8, 0xdead_beef);
+            let word_ptr = storage + 0x40 + (bucket / 64) * 8;
+            let old = crate::guest_read_u64(word_ptr);
+            crate::guest_write_u64(word_ptr, old | (1 << (bucket % 64)));
+        }
+        // Probe the bucket the way the guest's inlined find does.
+        let bit = unsafe {
+            (crate::guest_read_u64(storage + 0x40 + (bucket / 64) * 8) >> (bucket % 64)) & 1
+        };
+        assert_eq!(bit, 1, "bitmap bit follows the insert");
+        assert_eq!(unsafe { crate::guest_read_u64(keys + bucket) } & 0xff, 0x2a);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(values + bucket * 8) },
+            0xdead_beef
+        );
     }
 }

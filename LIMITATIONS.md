@@ -161,6 +161,13 @@ clearly — nothing silently fakes success (unless the opt-in
   stdlib `Dictionary` operations (iteration via `_NativeDictionary.makeIterator`,
   insertion/removal, `Dictionary(_:)` literal init) are still missing
   symbols.
+- `_DictionaryStorage.allocate(capacity:)` creates storage with generously
+  sized per-bucket keys/values arrays (64 bytes per bucket, 32 above capacity
+  4096) because the element strides are not stored in the storage's header and
+  guest code uses its own compile-time strides. The storage layout matches
+  Swift 5.9's inlined lookup (count, scale, seed, keys, values, inline bucket
+  bitmap); mutation paths that need `_DictionaryStorage.copy/resize/convert`,
+  `_NativeDictionary` insert/remove or iteration are still missing symbols.
 - Imported Swift value-type metadata is synthesized from a small layout table
   (`swift_value_layout` in `crates/i2d64-hle/src/swift.rs`) because
   libswiftCore/libswiftFoundation/libswiftDispatch are HLE-backed. Struct/enum
