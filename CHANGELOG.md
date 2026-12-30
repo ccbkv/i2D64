@@ -1,3 +1,54 @@
+## Round 83 — inherited `+initialize` (Kotlin/Native), navigation/tab containers
+
+The second session log shows the Round 82 fix worked: the root view is now
+registered (`root_vc=BFCApplicaitonDelegateNavigationViewController`,
+`root_view=UIView`, `root_view_registered=true`), but it has no subviews.
+That root controller is a `UINavigationController` subclass, and HLE had no
+navigation/tab container implementation at all. Two root causes:
+
+- **`+initialize` was only sent to the class that defines it.** Objective-C
+  sends `+initialize` once per class (inherited implementation, receiver = the
+  subclass being initialized). Kotlin/Native's `KntrBase +initialize` is what
+  registers every exported Kotlin class's ObjC methods with `class_addMethod`
+  (it looks up the class's metadata by `class_getName(self)`). Since only
+  `KntrBase` itself was initialized, `KntrGripper_booterKt` never got its
+  class method and `+createGripperComponentHolder` answered nil. The static
+  metadata confirms it: `KntrGripper_booterKt` has empty method lists while
+  `KntrBase +initialize` loops over method tables calling `class_addMethod`.
+  `ensure_class_initialized` now resolves `initialize` through the superclass
+  chain and sends it with the class itself as receiver
+  ([objc.rs:2766](<E:/Project/i2D64/crates/i2d64-hle/src/objc.rs#L2766>)).
+- **Container controllers**: the child stack is stored in the controller's
+  `array_val`; the selected child's view is attached under the container's
+  view and other children are hidden
+  ([metal_vk.rs:4246](<E:/Project/i2D64/crates/i2d64-hle/src/metal_vk.rs#L4246>)).
+  Added `UINavigationController`: `initWithRootViewController:`,
+  `pushViewController:animated:`, `popViewControllerAnimated:`,
+  `setViewControllers:`/`setViewControllers:animated:`, `viewControllers`,
+  `topViewController`; `UITabBarController`: `setViewControllers:`,
+  `viewControllers`, `selectedIndex`/`setSelectedIndex:`,
+  `selectedViewController`/`setSelectedViewController:`.
+
+Also, `s_UIApplicationMain` now checks
+`application:didFinishLaunchingWithOptions:` through the superclass chain
+(`BiliAppDelegate` inherits it from `BFCApplicationDelegate`), so it no
+longer sends the legacy `applicationDidFinishLaunching:` fallback and the
+bogus `-[BiliAppDelegate applicationDidFinishLaunching:]` missing entry goes
+away.
+
+Remaining known gaps from the 9-selector list: NSURLSession/GTMSessionFetcher
+HTTP (no TLS), `-[BFCOnlineConfigPreferences configDict]` (not in the ObjC
+method lists/categories of the extracted images — likely a category in
+`BilibiliVideoTools.dylib`), and
+`+[GTMSessionFetcherUserDefaultsFactory fetcherUserDefaults]`: that class does
+not exist statically; HLE's `NSClassFromString` synthesises a placeholder
+class for every unknown name instead of returning nil, which turns a
+`NSClassFromString` miss into a fake class and a missing-selector log
+(`GTMSessionFetcher` itself does implement `+fetcherUserDefaults`).
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline`. The test binary could not be linked
+  here (`cc` missing), so the unit test suite still needs a local run.
+
 ## Round 82 — root-view registration, `viewDidLoad` gating, Foundation gaps
 
 The session log's UI tree settled the question: `key_window=BiliWindow` is the

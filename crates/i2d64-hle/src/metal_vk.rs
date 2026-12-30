@@ -4237,6 +4237,220 @@ fn hm_uiwindow_root_vc(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
     regs.set_ret_int(vc);
 }
 
+// ---------------------------------------------------------------------------
+// Container view controllers (UINavigationController / UITabBarController).
+// The child stack lives in the controller object's `array_val`; the
+// compositor draws the selected child's view under the container's view.
+// ---------------------------------------------------------------------------
+
+fn container_children(env: &mut Environment, recv: GuestUSize) -> Vec<GuestUSize> {
+    crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .map(|o| o.array_val.clone())
+        .unwrap_or_default()
+}
+
+fn container_set_children(env: &mut Environment, recv: GuestUSize, children: Vec<GuestUSize>) {
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+        o.array_val = children;
+    }
+}
+
+/// Make the child stack visible under the container's view, hiding all but
+/// the selected child.
+fn container_show_children(env: &mut Environment, recv: GuestUSize, selected: usize) {
+    let _ = msg_send_0(env, recv, "view");
+    let parent_view = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.props.get("view").copied())
+        .unwrap_or(0);
+    if parent_view == 0 {
+        return;
+    }
+    ensure_view_node(env, parent_view, None);
+    let children = container_children(env, recv);
+    let mut child_views = Vec::new();
+    let mut selected_view = 0;
+    for (index, &vc) in children.iter().enumerate() {
+        if vc == 0 {
+            continue;
+        }
+        let view = msg_send_0(env, vc, "view");
+        if view == 0 {
+            continue;
+        }
+        ensure_view_node(env, view, None);
+        child_views.push(view);
+        if index == selected {
+            selected_view = view;
+        }
+    }
+    let gfx = &mut crate::state(env).graphics;
+    if let Some(node) = gfx.views.get_mut(&parent_view) {
+        for &view in &child_views {
+            if !node.subviews.contains(&view) {
+                node.subviews.push(view);
+            }
+        }
+    }
+    for &view in &child_views {
+        if let Some(node) = gfx.views.get_mut(&view) {
+            node.hidden = view != selected_view;
+        }
+    }
+}
+
+fn controller_array(env: &mut Environment, children: &[GuestUSize]) -> GuestUSize {
+    let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+        o.array_val = children.to_vec();
+    }
+    arr
+}
+
+fn hm_uinav_init_root(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let target = if recv != 0 {
+        recv
+    } else {
+        crate::state(env)
+            .objc
+            .alloc_object("UINavigationController")
+    };
+    let root = regs.x[2];
+    let children = if root != 0 { vec![root] } else { Vec::new() };
+    container_set_children(env, target, children);
+    container_show_children(env, target, 0);
+    regs.set_ret_int(target);
+}
+
+fn hm_uinav_push(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let vc = regs.x[2];
+    if vc != 0 {
+        let mut children = container_children(env, recv);
+        children.push(vc);
+        container_set_children(env, recv, children.clone());
+        container_show_children(env, recv, children.len() - 1);
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_uinav_pop(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let mut children = container_children(env, recv);
+    let popped = if children.len() > 1 {
+        children.pop().unwrap_or(0)
+    } else {
+        0
+    };
+    container_set_children(env, recv, children.clone());
+    container_show_children(env, recv, children.len().saturating_sub(1));
+    regs.set_ret_int(popped);
+}
+
+fn hm_uinav_set_vcs(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let arr = regs.x[2];
+    let children: Vec<GuestUSize> = if arr != 0 {
+        crate::state(env)
+            .objc
+            .objects
+            .get(&arr)
+            .map(|o| o.array_val.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    container_set_children(env, recv, children.clone());
+    container_show_children(env, recv, children.len().saturating_sub(1));
+    regs.set_ret_int(0);
+}
+
+fn hm_uinav_vcs(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let children = container_children(env, recv);
+    let arr = controller_array(env, &children);
+    regs.set_ret_int(arr);
+}
+
+fn hm_uinav_top(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let top = container_children(env, recv).last().copied().unwrap_or(0);
+    regs.set_ret_int(top);
+}
+
+fn container_selected_index(env: &mut Environment, recv: GuestUSize) -> usize {
+    crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.props.get("selectedIndex").copied())
+        .unwrap_or(0) as usize
+}
+
+fn hm_uitab_set_vcs(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let arr = regs.x[2];
+    let children: Vec<GuestUSize> = if arr != 0 {
+        crate::state(env)
+            .objc
+            .objects
+            .get(&arr)
+            .map(|o| o.array_val.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let len = children.len();
+    container_set_children(env, recv, children);
+    let selected = container_selected_index(env, recv).min(len.saturating_sub(1));
+    container_show_children(env, recv, selected);
+    regs.set_ret_int(0);
+}
+
+fn hm_uitab_vcs(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let children = container_children(env, recv);
+    let arr = controller_array(env, &children);
+    regs.set_ret_int(arr);
+}
+
+fn hm_uitab_selected_index(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let index = container_selected_index(env, recv);
+    regs.set_ret_int(index as u64);
+}
+
+fn hm_uitab_set_selected_index(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
+    let index = regs.x[2] as usize;
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+        o.props.insert("selectedIndex".to_string(), index as u64);
+    }
+    container_show_children(env, recv, index);
+    regs.set_ret_int(0);
+}
+
+fn hm_uitab_selected_vc(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let index = container_selected_index(env, recv);
+    let vc = container_children(env, recv)
+        .get(index)
+        .copied()
+        .unwrap_or(0);
+    regs.set_ret_int(vc);
+}
+
+fn hm_uitab_set_selected_vc(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let vc = regs.x[2];
+    let children = container_children(env, recv);
+    let index = children.iter().position(|&c| c == vc).unwrap_or(0);
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+        o.props.insert("selectedIndex".to_string(), index as u64);
+    }
+    container_show_children(env, recv, index);
+    regs.set_ret_int(0);
+}
+
 fn hm_uiwindow_make_key(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     crate::state(env).graphics.key_window = recv;
     if let Some(vc) = crate::state(env)
@@ -4624,16 +4838,18 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
         opts_dict,
     );
 
-    let has_launch_with_opts = crate::state(env)
-        .objc
-        .classes
-        .get(&delegate_cls_name)
-        .and_then(|c| {
-            c.instance_methods
-                .get("application:didFinishLaunchingWithOptions:")
-        })
-        .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
-        .unwrap_or(false);
+    // Look through the superclass chain: `BiliAppDelegate` inherits
+    // `application:didFinishLaunchingWithOptions:` from BFCApplicationDelegate,
+    // so checking only the class's own method table picked the legacy
+    // fallback and sent an extra unimplemented `applicationDidFinishLaunching:`.
+    let has_launch_with_opts = matches!(
+        crate::state(env).objc.lookup_method(
+            &delegate_cls_name,
+            "application:didFinishLaunchingWithOptions:",
+            false,
+        ),
+        Some(crate::objc::MethodImp::Guest(_))
+    );
     if has_launch_with_opts {
         let _ = msg_send_2(
             env,
@@ -9091,6 +9307,73 @@ pub fn init(env: &mut Environment) {
         "UIViewController",
         "isViewLoaded",
         MethodImp::Host(hm_uivc_is_view_loaded),
+    );
+    // Container view controllers: keep the child stack, show the selected
+    // child's view under the container's view.
+    objc.add_instance_method(
+        "UINavigationController",
+        "initWithRootViewController:",
+        MethodImp::Host(hm_uinav_init_root),
+    );
+    objc.add_instance_method(
+        "UINavigationController",
+        "pushViewController:animated:",
+        MethodImp::Host(hm_uinav_push),
+    );
+    objc.add_instance_method(
+        "UINavigationController",
+        "popViewControllerAnimated:",
+        MethodImp::Host(hm_uinav_pop),
+    );
+    objc.add_instance_method(
+        "UINavigationController",
+        "setViewControllers:",
+        MethodImp::Host(hm_uinav_set_vcs),
+    );
+    objc.add_instance_method(
+        "UINavigationController",
+        "setViewControllers:animated:",
+        MethodImp::Host(hm_uinav_set_vcs),
+    );
+    objc.add_instance_method(
+        "UINavigationController",
+        "viewControllers",
+        MethodImp::Host(hm_uinav_vcs),
+    );
+    objc.add_instance_method(
+        "UINavigationController",
+        "topViewController",
+        MethodImp::Host(hm_uinav_top),
+    );
+    objc.add_instance_method(
+        "UITabBarController",
+        "setViewControllers:",
+        MethodImp::Host(hm_uitab_set_vcs),
+    );
+    objc.add_instance_method(
+        "UITabBarController",
+        "viewControllers",
+        MethodImp::Host(hm_uitab_vcs),
+    );
+    objc.add_instance_method(
+        "UITabBarController",
+        "selectedIndex",
+        MethodImp::Host(hm_uitab_selected_index),
+    );
+    objc.add_instance_method(
+        "UITabBarController",
+        "setSelectedIndex:",
+        MethodImp::Host(hm_uitab_set_selected_index),
+    );
+    objc.add_instance_method(
+        "UITabBarController",
+        "selectedViewController",
+        MethodImp::Host(hm_uitab_selected_vc),
+    );
+    objc.add_instance_method(
+        "UITabBarController",
+        "setSelectedViewController:",
+        MethodImp::Host(hm_uitab_set_selected_vc),
     );
     // UITouch & UIEvent
     objc.add_instance_method(

@@ -2777,20 +2777,24 @@ fn ensure_class_initialized(env: &mut Environment, class_name: &str) {
         .initialized_classes
         .insert(class_name.to_string());
 
-    let (super_name, cls_ptr, init_imp) = {
+    let (super_name, cls_ptr) = {
         let objc = &crate::state(env).objc;
         match objc.classes.get(class_name) {
-            Some(c) => (
-                c.superclass.clone(),
-                c.class_ptr,
-                c.class_methods.get("initialize").copied(),
-            ),
+            Some(c) => (c.superclass.clone(), c.class_ptr),
             None => return,
         }
     };
     if let Some(sup) = super_name {
         ensure_class_initialized(env, &sup);
     }
+    // A subclass inherits `+initialize`: the runtime sends it once per class
+    // with the class itself as the receiver. Kotlin/Native relies on this to
+    // register each exported class's methods via class_addMethod; only
+    // running it for the class that literally defines the method left every
+    // subclass's ObjC methods missing.
+    let init_imp = crate::state(env)
+        .objc
+        .lookup_method(class_name, "initialize", true);
     if let Some(MethodImp::Guest(addr)) = init_imp {
         if cls_ptr != 0 {
             let sel = crate::state(env).objc.intern_sel("initialize");
