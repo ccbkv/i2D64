@@ -52,26 +52,72 @@ pub fn ui_tree_snapshot() -> String {
         .unwrap_or_default()
 }
 
-fn snapshot_ui_tree(gfx: &GraphicsState) {
+fn snapshot_ui_tree(env: &mut Environment) {
     let mut guard = UI_TREE_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(cache) = guard.as_ref() {
         if cache.updated.elapsed() < Duration::from_secs(1) {
             return;
         }
     }
+    let (root_vc, root_vc_class, root_view, root_view_class) = {
+        let key_win = crate::state(env).graphics.key_window;
+        let objc = &crate::state(env).objc;
+        let vc = objc
+            .objects
+            .get(&key_win)
+            .and_then(|o| o.props.get("rootViewController").copied())
+            .unwrap_or(0);
+        let vc_class = objc
+            .objects
+            .get(&vc)
+            .map(|o| o.class_name.clone())
+            .unwrap_or_default();
+        let view = objc
+            .objects
+            .get(&vc)
+            .and_then(|o| o.props.get("view").copied())
+            .unwrap_or(0);
+        let view_class = objc
+            .objects
+            .get(&view)
+            .map(|o| o.class_name.clone())
+            .unwrap_or_default();
+        (vc, vc_class, view, view_class)
+    };
+    let gfx = &crate::state(env).graphics;
     let mut views: Vec<&ViewNode> = gfx.views.values().collect();
     views.sort_by_key(|view| view.obj);
     let mut out = vec![format!(
-        "key_window={:#x} views={} splash_screens={}",
+        "key_window={:#x} views={} splash_screens={} root_vc={}({:#x}) root_view={}({:#x}) root_view_registered={}",
         gfx.key_window,
         views.len(),
-        gfx.splash_screens.len()
+        gfx.splash_screens.len(),
+        root_vc_class,
+        root_vc,
+        root_view_class,
+        root_view,
+        gfx.views.contains_key(&root_view)
     )];
     for view in views.iter().take(24) {
         let name: String = view.class_name.chars().take(60).collect();
         let text: String = view.text.chars().take(24).collect();
+        let subs: Vec<String> = view
+            .subviews
+            .iter()
+            .take(8)
+            .map(|child| {
+                format!(
+                    "{child:#x}{}",
+                    if gfx.views.contains_key(child) {
+                        ""
+                    } else {
+                        "(orphan)"
+                    }
+                )
+            })
+            .collect();
         out.push(format!(
-            "  {name} {:#x} ({:.0},{:.0} {:.0}x{:.0}) hidden={} bg_a={} text={text:?} image={} subviews={}",
+            "  {name} {:#x} ({:.0},{:.0} {:.0}x{:.0}) hidden={} bg_a={} text={text:?} image={} subviews=[{}]",
             view.obj,
             view.x,
             view.y,
@@ -80,7 +126,7 @@ fn snapshot_ui_tree(gfx: &GraphicsState) {
             view.hidden,
             view.bg_color[3],
             view.image_tex.is_some(),
-            view.subviews.len()
+            subs.join(", ")
         ));
     }
     *guard = Some(UiTreeCache {
@@ -3754,6 +3800,67 @@ fn hm_uiview_init_coder(env: &mut Environment, regs: &mut Regs, recv: GuestUSize
     hm_uiview_init_frame(env, regs, recv, sel);
 }
 
+/// Guest UIScreen bounds in points, honoring the framebuffer orientation
+/// (same rule as `-[UIScreen bounds]`).
+fn screen_bounds_points(env: &Environment) -> (f32, f32) {
+    let model = env.settings.device_model();
+    let landscape = display_buffer()
+        .lock()
+        .map(|fb| fb.width > fb.height)
+        .unwrap_or(false);
+    if landscape {
+        (
+            model.screen_points.0.max(model.screen_points.1) as f32,
+            model.screen_points.0.min(model.screen_points.1) as f32,
+        )
+    } else {
+        (model.screen_points.0 as f32, model.screen_points.1 as f32)
+    }
+}
+
+/// Make sure a view object has a composited ViewNode; creates one with a
+/// screen-sized default frame when missing.
+fn ensure_view_node(env: &mut Environment, view: GuestUSize, class_name: Option<&str>) {
+    if view == 0 || crate::state(env).graphics.views.contains_key(&view) {
+        return;
+    }
+    let (w, h) = screen_bounds_points(env);
+    let cls = class_name
+        .map(str::to_string)
+        .or_else(|| {
+            crate::state(env)
+                .objc
+                .objects
+                .get(&view)
+                .map(|o| o.class_name.clone())
+        })
+        .unwrap_or_else(|| "UIView".to_string());
+    crate::state(env).graphics.views.insert(
+        view,
+        ViewNode {
+            obj: view,
+            class_name: cls,
+            x: 0.0,
+            y: 0.0,
+            w: w.max(1.0),
+            h: h.max(1.0),
+            bg_color: [0, 0, 0, 0],
+            text: String::new(),
+            text_color: [240, 244, 255, 255],
+            image_tex: None,
+            subviews: Vec::new(),
+            hidden: false,
+            button_target: 0,
+            button_action: String::new(),
+        },
+    );
+}
+
+fn hm_uiview_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    ensure_view_node(env, recv, None);
+    regs.set_ret_int(recv);
+}
+
 fn hm_uiview_init_frame(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let x = f64::from_bits(regs.v[0][0]) as f32;
     let y = f64::from_bits(regs.v[1][0]) as f32;
@@ -3943,6 +4050,7 @@ fn hm_uiview_set_bg(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _s
         ((rgba >> 8) & 0xff) as u8,
         (rgba & 0xff) as u8,
     ];
+    ensure_view_node(env, recv, None);
     if let Some(v) = crate::state(env).graphics.views.get_mut(&recv) {
         v.bg_color = c;
     }
@@ -3993,6 +4101,7 @@ fn hm_uiview_set_frame(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
 
 fn hm_uiview_set_hidden(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let hidden = regs.x[2] != 0;
+    ensure_view_node(env, recv, None);
     if let Some(v) = crate::state(env).graphics.views.get_mut(&recv) {
         v.hidden = hidden;
     }
@@ -4164,6 +4273,9 @@ fn hm_uivc_set_view(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _s
         o.props
             .insert("viewLoaded".to_string(), if v != 0 { 1 } else { 0 });
     }
+    // Setting the view (e.g. from an overridden `loadView`) must not mark
+    // `viewDidLoad` as already delivered.
+    ensure_view_node(env, v, None);
     regs.set_ret_int(0);
 }
 
@@ -4179,45 +4291,51 @@ fn hm_uivc_is_view_loaded(env: &mut Environment, regs: &mut Regs, recv: GuestUSi
 }
 
 fn hm_uivc_view(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
-    if let Some(v) = crate::state(env)
+    let existing = crate::state(env)
         .objc
         .objects
         .get(&recv)
         .and_then(|o| o.props.get("view").copied())
-    {
-        if v != 0 {
+        .filter(|&v| v != 0);
+    let did_load = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .is_some_and(|o| o.props.contains_key("viewDidLoadCalled"));
+    if let Some(v) = existing {
+        if did_load {
             regs.set_ret_int(v);
             return;
         }
     }
-    let default_v = crate::state(env).objc.alloc_object("UIView");
-    if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
-        o.props.insert("view".to_string(), default_v);
-    }
-    let nib_name = {
-        let objc = &crate::state(env).objc;
-        objc.objects
-            .get(&recv)
-            .and_then(|object| object.props.get("nibName"))
-            .and_then(|&name| objc.read_nsstring(name))
-    };
-    if let Some(name) = nib_name {
-        crate::legacy_nib::load_nib(env, &name, recv);
-        if let Some(object) = crate::state(env).objc.objects.get_mut(&recv) {
-            object.props.remove("viewLoaded");
+    let mut default_v = existing.unwrap_or(0);
+    if default_v == 0 {
+        default_v = crate::state(env).objc.alloc_object("UIView");
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.props.insert("view".to_string(), default_v);
         }
-    }
-    let has_guest_load_view = {
-        let objc = &crate::state(env).objc;
-        objc.objects
-            .get(&recv)
-            .and_then(|o| objc.classes.get(&o.class_name))
-            .and_then(|cls| cls.instance_methods.get("loadView"))
-            .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
-            .unwrap_or(false)
-    };
-    if has_guest_load_view {
-        let _ = msg_send_0(env, recv, "loadView");
+        let nib_name = {
+            let objc = &crate::state(env).objc;
+            objc.objects
+                .get(&recv)
+                .and_then(|object| object.props.get("nibName"))
+                .and_then(|&name| objc.read_nsstring(name))
+        };
+        if let Some(name) = nib_name {
+            crate::legacy_nib::load_nib(env, &name, recv);
+        }
+        let has_guest_load_view = {
+            let objc = &crate::state(env).objc;
+            objc.objects
+                .get(&recv)
+                .and_then(|o| objc.classes.get(&o.class_name))
+                .and_then(|cls| cls.instance_methods.get("loadView"))
+                .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
+                .unwrap_or(false)
+        };
+        if has_guest_load_view {
+            let _ = msg_send_0(env, recv, "loadView");
+        }
     }
     let final_v = crate::state(env)
         .objc
@@ -4229,15 +4347,19 @@ fn hm_uivc_view(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: 
     if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
         o.props.insert("view".to_string(), final_v);
     }
+    ensure_view_node(env, final_v, None);
+    // `viewDidLoad` is delivered by `-view` when the view has been loaded.
+    // It must not be skipped just because the view was assigned through
+    // `setView:` (e.g. a Swift `loadView` override) — the old code keyed this
+    // on `viewLoaded`, so those controllers never ran their setup.
     let already_loaded = crate::state(env)
         .objc
         .objects
         .get(&recv)
-        .and_then(|o| o.props.get("viewLoaded").copied())
-        .unwrap_or(0)
-        != 0;
+        .is_some_and(|o| o.props.contains_key("viewDidLoadCalled"));
     if !already_loaded {
         if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.props.insert("viewDidLoadCalled".to_string(), 1);
             o.props.insert("viewLoaded".to_string(), 1);
         }
         let _ = msg_send_0(env, recv, "viewDidLoad");
@@ -5239,12 +5361,12 @@ pub fn composite_frame(env: &mut Environment) {
         gfx.splash_frames_elapsed = gfx.splash_frames_elapsed.saturating_add(1);
         gfx.splash_frames_elapsed
     };
+    snapshot_ui_tree(env);
     let gfx = &crate::state(env).graphics;
     let has_clear = gfx.has_custom_clear;
     let clear_col = gfx.clear_color;
     let draw_calls = gfx.draw_calls;
     let views = &gfx.views;
-    snapshot_ui_tree(gfx);
     let textures = &gfx.textures;
     let splash_count = gfx.splash_screens.len().min(2);
     let guest_has_rendered = draw_calls > 0;
@@ -8849,11 +8971,14 @@ pub fn init(env: &mut Environment) {
         "CAMetalLayer",
         "CAEAGLLayer",
     ] {
-        objc.add_instance_method(
-            vcls,
-            "initWithFrame:",
-            MethodImp::Host(hm_uiview_init_frame),
-        );
+    objc.add_instance_method(
+        vcls,
+        "initWithFrame:",
+        MethodImp::Host(hm_uiview_init_frame),
+    );
+        if vcls != "CALayer" {
+            objc.add_instance_method(vcls, "init", MethodImp::Host(hm_uiview_init));
+        }
         objc.add_instance_method(
             vcls,
             "initWithCoder:",

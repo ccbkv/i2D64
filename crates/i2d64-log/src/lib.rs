@@ -684,21 +684,42 @@ pub fn trace_is_noise(sym: &str) -> bool {
 /// One-time-per-selector log for messages that dispatch to the silent nil
 /// fallback - a missing `-[Class sel]` returning 0 looks exactly like a
 /// working no-op from the guest side and froze games invisibly.
-static MISSING_OBJC: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static MISSING_OBJC: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
 
 pub fn log_missing_objc_method(class: &str, sel: &str, is_class_method: bool) {
     let mut seen = MISSING_OBJC.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.iter().any(|(c, s2)| c == class && s2 == sel) {
+    if seen
+        .iter()
+        .any(|(c, s2, _)| c == class && s2 == sel)
+    {
         return;
     }
     if seen.len() >= 96 {
         return;
     }
-    seen.push((class.to_string(), sel.to_string()));
+    seen.push((class.to_string(), sel.to_string(), is_class_method));
     let sign = if is_class_method { "+" } else { "-" };
     log_info!(
         "objc: no implementation for {sign}[{class} {sel}] - returning nil (further missing selectors are silent)"
     );
+}
+
+/// Selectors the guest sent that no imp handled so far, in first-hit order
+/// (`-[Class sel]` / `+[Class sel]`). Included in crash/watchdog reports so a
+/// nil-returning UIKit/Foundation method is visible without digging through
+/// the session file.
+pub fn missing_objc_methods() -> Vec<String> {
+    let seen = MISSING_OBJC.lock().unwrap_or_else(|e| e.into_inner());
+    seen.iter()
+        .map(|(class, sel, is_class_method)| {
+            format!(
+                "{}[{} {}]",
+                if *is_class_method { "+" } else { "-" },
+                class,
+                sel
+            )
+        })
+        .collect()
 }
 
 /// Record one traced guest->host call (symbol name + guest caller).

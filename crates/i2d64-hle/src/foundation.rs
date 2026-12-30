@@ -6115,6 +6115,192 @@ fn hm_nsstring_size_with_font(env: &mut Environment, regs: &mut Regs, recv: Gues
     regs.v[1] = [height.to_bits(), 0];
 }
 
+    /// `-[NSString pathComponents]`.
+    fn hm_nsstring_path_components(
+        env: &mut Environment,
+        regs: &mut Regs,
+        recv: GuestUSize,
+        _sel: &str,
+    ) {
+        let text = crate::state(env)
+            .objc
+            .read_nsstring(recv)
+            .unwrap_or_default();
+        let mut parts: Vec<String> = Vec::new();
+        let mut rest = text.as_str();
+        if rest.starts_with('/') {
+            parts.push("/".to_string());
+            rest = &rest[1..];
+        }
+        for part in rest.split('/') {
+            if !part.is_empty() {
+                parts.push(part.to_string());
+            }
+        }
+        let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+        for part in parts {
+            let item = crate::state(env).objc.alloc_nsstring(&part);
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+                o.array_val.push(item);
+            }
+        }
+        regs.set_ret_int(arr);
+    }
+
+    /// `+[NSCharacterSet whitespace...CharacterSet]` and friends. The set is a
+    /// marker object; `stringByTrimmingCharactersInSet:` interprets it.
+    fn hm_nschar_builtin(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, sel: &str) {
+        let kind: u64 = match sel {
+            "whitespaceCharacterSet" => 0,
+            "newlineCharacterSet" => 1,
+            "whitespaceAndNewlineCharacterSet" => 2,
+            "decimalDigitCharacterSet" => 3,
+            _ => 4,
+        };
+        let set = crate::state(env).objc.alloc_object("NSCharacterSet");
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&set) {
+            o.props.insert("builtin".to_string(), kind);
+        }
+        regs.set_ret_int(set);
+    }
+
+    fn hm_nschar_with_string(
+        env: &mut Environment,
+        regs: &mut Regs,
+        _recv: GuestUSize,
+        _sel: &str,
+    ) {
+        let chars = crate::state(env)
+            .objc
+            .read_nsstring(regs.x[2])
+            .unwrap_or_default();
+        let chars_obj = crate::state(env).objc.alloc_nsstring(&chars);
+        let set = crate::state(env).objc.alloc_object("NSCharacterSet");
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&set) {
+            o.props.insert("builtin".to_string(), 4);
+            o.props.insert("chars".to_string(), chars_obj);
+        }
+        regs.set_ret_int(set);
+    }
+
+    fn hm_nsstring_trim_set(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+        let text = crate::state(env)
+            .objc
+            .read_nsstring(recv)
+            .unwrap_or_default();
+        let set_obj = regs.x[2];
+        let (kind, chars) = {
+            let objc = &crate::state(env).objc;
+            let object = objc.objects.get(&set_obj);
+            let kind = object
+                .and_then(|o| o.props.get("builtin").copied())
+                .unwrap_or(2);
+            let chars = object
+                .and_then(|o| o.props.get("chars").copied())
+                .and_then(|c| objc.read_nsstring(c))
+                .unwrap_or_default();
+            (kind, chars)
+        };
+        let trimmed = if kind == 4 && !chars.is_empty() {
+            text.trim_matches(|c: char| chars.contains(c)).to_string()
+        } else if kind == 0 {
+            text.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\u{00a0}')
+                .to_string()
+        } else if kind == 1 {
+            text.trim_matches(|c: char| {
+                c == '\n' || c == '\r' || c == '\u{000b}' || c == '\u{000c}'
+            })
+            .to_string()
+        } else if kind == 3 {
+            text.trim_matches(|c: char| c.is_ascii_digit()).to_string()
+        } else {
+            text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                .to_string()
+        };
+        let out = crate::state(env).objc.alloc_nsstring(&trimmed);
+        regs.set_ret_int(out);
+    }
+
+    fn hm_nsarray_subarray_range(
+        env: &mut Environment,
+        regs: &mut Regs,
+        recv: GuestUSize,
+        _sel: &str,
+    ) {
+        let loc = regs.x[2] as usize;
+        let len = regs.x[3] as usize;
+        let items: Vec<GuestUSize> = crate::state(env)
+            .objc
+            .objects
+            .get(&recv)
+            .map(|o| o.array_val.clone())
+            .unwrap_or_default();
+        let start = loc.min(items.len());
+        let end = start.saturating_add(len).min(items.len());
+        let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+            o.array_val = items[start..end].to_vec();
+        }
+        regs.set_ret_int(arr);
+    }
+
+    fn hm_nspointerarray_compact(
+        env: &mut Environment,
+        regs: &mut Regs,
+        recv: GuestUSize,
+        _sel: &str,
+    ) {
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.array_val.retain(|&p| p != 0);
+        }
+        regs.set_ret_int(0);
+    }
+
+    // Missing-selector round: path/trim helpers, NSCharacterSet, subarrays,
+    // NSPointerArray compaction/enumeration.
+    for cls in ["NSString", "NSMutableString"] {
+        objc.add_instance_method(
+            cls,
+            "pathComponents",
+            MethodImp::Host(hm_nsstring_path_components),
+        );
+        objc.add_instance_method(
+            cls,
+            "stringByTrimmingCharactersInSet:",
+            MethodImp::Host(hm_nsstring_trim_set),
+        );
+    }
+    for sel in [
+        "whitespaceCharacterSet",
+        "newlineCharacterSet",
+        "whitespaceAndNewlineCharacterSet",
+        "decimalDigitCharacterSet",
+    ] {
+        objc.add_class_method("NSCharacterSet", sel, MethodImp::Host(hm_nschar_builtin));
+    }
+    objc.add_class_method(
+        "NSCharacterSet",
+        "characterSetWithCharactersInString:",
+        MethodImp::Host(hm_nschar_with_string),
+    );
+    for cls in ["NSArray", "NSMutableArray"] {
+        objc.add_instance_method(
+            cls,
+            "subarrayWithRange:",
+            MethodImp::Host(hm_nsarray_subarray_range),
+        );
+    }
+    objc.add_instance_method(
+        "NSPointerArray",
+        "compact",
+        MethodImp::Host(hm_nspointerarray_compact),
+    );
+    objc.add_instance_method(
+        "NSPointerArray",
+        "countByEnumeratingWithState:objects:count:",
+        MethodImp::Host(hm_nsfast_enum),
+    );
+
     // Missing-selector round: real implementations named by the dispatch log.
     for cls in ["NSString", "NSMutableString"] {
         objc.add_class_method(

@@ -239,7 +239,14 @@ pub fn builtin_superclass(name: &str) -> &'static str {
         "UITextView" => "UIScrollView",
         "UICollectionViewCell" => "UICollectionReusableView",
         "UIViewController" => "UIResponder",
-        "UINavigationController" | "UIAlertController" => "UIViewController",
+        "UINavigationController"
+        | "UITabBarController"
+        | "UISplitViewController"
+        | "UIPageViewController"
+        | "UITableViewController"
+        | "UICollectionViewController"
+        | "UISearchController"
+        | "UIAlertController" => "UIViewController",
         "UIGestureRecognizer" => "NSObject",
         "UITapGestureRecognizer"
         | "UIPanGestureRecognizer"

@@ -1922,6 +1922,14 @@ fn report_crash(app_title: &str, reason: &str, full_report: Option<String>) {
     if !objc_sends.is_empty() {
         i2d64_log::log_error!("LAST OBJC SENDS: {}", objc_sends.join(" -> "));
     }
+    let missing = i2d64_log::missing_objc_methods();
+    if !missing.is_empty() {
+        i2d64_log::log_error!(
+            "MISSING OBJC SELECTORS ({}): {}",
+            missing.len(),
+            missing.join(" | ")
+        );
+    }
     i2d64_log::log_error!("==================================================");
 
     let details = full_report.unwrap_or_else(|| {
@@ -1932,6 +1940,13 @@ fn report_crash(app_title: &str, reason: &str, full_report: Option<String>) {
             out.push_str("Recent HLE Calls before crash:\n");
             for c in calls.iter().rev().take(16).rev() {
                 out.push_str(&format!("  • {}\n", c));
+            }
+            out.push('\n');
+        }
+        if !missing.is_empty() {
+            out.push_str("Missing ObjC selectors (first hit, returning nil):\n");
+            for m in &missing {
+                out.push_str(&format!("  - {}\n", m));
             }
             out.push('\n');
         }

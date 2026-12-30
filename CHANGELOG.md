@@ -1,3 +1,85 @@
+## Round 82 — root-view registration, `viewDidLoad` gating, Foundation gaps
+
+The session log's UI tree settled the question: `key_window=BiliWindow` is the
+only `ViewNode`; the window has one subview (the root view controller's view)
+but that view never got a node, so `composite_frame` had nothing to draw. The
+missing-selector list (14 entries) plus a quick binary inspection showed:
+
+- `BiliAppDelegate` inherits `application:didFinishLaunchingWithOptions:`
+  from `BFCApplicationDelegate` (its own ObjC methods are only
+  `launchingModulesWithApplication:options:` and `registerModules`), so the
+  launch callback did run; the
+  `-[BiliAppDelegate applicationDidFinishLaunching:]` miss is HLE's redundant
+  legacy fallback call.
+- `KntrGripper_booterKt` (Kotlin/Native) has no static ObjC methods; its
+  `KntrBase` superclass has `+load`, so the runtime registers
+  `createGripperComponentHolder` dynamically and HLE currently answers nil.
+- `BFCOnlineConfigPreferences` only exposes `configName`/`shared` in its ObjC
+  metadata (`configDict` lives elsewhere), and
+  `GTMSessionFetcherUserDefaultsFactory` is not in the extracted images
+  (likely `BilibiliVideoTools.dylib`).
+
+Fixes in this round:
+
+- `-[UIViewController view]` no longer keys `viewDidLoad` on `viewLoaded`:
+  assigning `self.view` through `setView:` (e.g. a Swift `loadView` override)
+  used to mark the view as loaded and skip `viewDidLoad` for good. The callback
+  is now gated on a separate `viewDidLoadCalled` flag; the fast path also runs
+  it when the view was already set.
+- A view controller's view now always gets a `ViewNode` (screen-sized default
+  frame): default views, `setView:`, `-[UIView init]`, and the
+  `setBackgroundColor:`/`setHidden:` setters create one on demand. Previously
+  only `initWithFrame:`/`setFrame:`/`addSubview:`/label text/image did, so a
+  Swift `UIView()` root view stayed invisible even with children.
+- `builtin_superclass` now maps `UITabBarController`, `UISplitViewController`,
+  `UIPageViewController`, `UITableViewController`,
+  `UICollectionViewController` and `UISearchController` to `UIViewController`
+  (they were treated as plain `NSObject` subclasses).
+- Foundation selectors from the missing list: `-[NSString pathComponents]`,
+  `-[NSString stringByTrimmingCharactersInSet:]`,
+  `NSCharacterSet` whitespace/newline/decimal-digit sets and
+  `characterSetWithCharactersInString:`,
+  `-[NSArray/NSMutableArray subarrayWithRange:]`,
+  `-[NSPointerArray compact]` and its fast enumeration.
+- The heartbeat's `session ui tree:` now prints `root_vc`, `root_view`,
+  `root_view_registered` and marks subview ids that have no node as
+  `(orphan)`, so the next run shows the controller/view class names directly.
+
+Still open: the NSURLSession/GTMSessionFetcher HTTP stack (no TLS in HLE), the
+Kotlin/Native runtime's dynamic method registration, and the
+`BFCOnlineConfigPreferences.configDict` gap. Note the log's window frame was
+956x440: the framebuffer was landscape at launch, so `UIScreen.bounds`
+reported landscape points.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline`.
+
+## Round 81 — missing-selector list in reports; architecture notes
+
+The 90 s watchdog report after the `dispatch_after` fix shows the app is
+healthy but idle: `guest_presented=false`, `hle_calls=212480`, only the 5 s
+YYCache trim timer running. The guest main thread is in fact inside HLE's
+`run_interactive_loop` (started from `s_UIApplicationMain`), so "idle" means
+the app returned from `didFinishLaunching` and its UIKit tree has no visible
+content.
+
+- The crash/watchdog report now includes `MISSING OBJC SELECTORS (n): ...`
+  (first-hit, deduplicated, max 96) via a new
+  `i2d64_log::missing_objc_methods()` accessor, in addition to the session
+  log's INFO lines. This surfaces every UIKit/Foundation method the app
+  called that HLE answered with nil.
+- Rendering architecture (for the record): UIKit is emulated at the API level
+  (`initWithFrame:`, `setFrame:`, `addSubview:`, `setBackgroundColor:`,
+  `UILabel`/`UIImageView`/`UIButton`, `setRootViewController:`,
+  `makeKeyAndVisible`), each view stored as a `ViewNode` and composited every
+  frame by `composite_frame`. `SESSION_GUEST_PRESENTED` is set either by a
+  Metal/GL present or by `composite_frame` when the key window has a visible
+  non-window view with a background colour, text or image. There is no
+  CALayer tree / CATransaction commit / `drawRect:` rasterisation, and no
+  UIScene/UIWindowScene support; the app's Info.plist has no scene manifest,
+  so the delegate+window path applies.
+- Verified `i2d64-log` with `cargo check -p i2d64-log --target
+  x86_64-unknown-linux-gnu --offline`.
+
 ## Round 80 — UIKit view-tree snapshot in the heartbeat
 
 After the `dispatch_after` deadline fix the host-side timer spin is gone:
