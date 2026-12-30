@@ -1,3 +1,27 @@
+## Round 75 — Swift empty-collection singletons (`__swiftEmptyArrayStorage` etc.)
+
+After Round 74 the app got past the dictionary-literal builder and then trapped
+(SIGTRAP / `brk` at `bili-universal+0x5133db8`) while initializing a global
+empty dictionary literal: the compiler passes `__swiftEmptyArrayStorage` for
+the empty variadic, and the typed builder reads its count at +0x10. HLE had no
+handling for the three stdlib data symbols, so they resolved to missing-symbol
+host stubs (code): the builder read instruction bytes as a count and iterated
+garbage keys until the duplicate-key trap fired.
+
+- `swift::resolve_empty_singleton` builds and caches real objects for
+  `__swiftEmptyArrayStorage` (array storage header: count 0 at +0x10, capacity
+  0 at +0x18), `__swiftEmptyDictionarySingleton` (empty dictionary storage in
+  the Swift 5.9 layout used by the bridge/allocate) and
+  `__swiftEmptySetSingleton` (empty set storage with a zeroed bitmap). Their
+  refcounts are pinned (immortal). The hook is consulted from
+  `objc::resolve_dynamic_hle_variable`, so the data binds resolve to these
+  objects, not to code stubs.
+- Test: the three objects have count 0, repeated lookups return the cached
+  address, unknown names fall through, and the dynamic-variable hook returns
+  the array object for `__swiftEmptyArrayStorage`.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt.
+
 ## Round 74 — `_DictionaryStorage.allocate(capacity:)` and the Hasher `self` register
 
 The next stop with auto-stub off was

@@ -168,6 +168,12 @@ clearly — nothing silently fakes success (unless the opt-in
   Swift 5.9's inlined lookup (count, scale, seed, keys, values, inline bucket
   bitmap); mutation paths that need `_DictionaryStorage.copy/resize/convert`,
   `_NativeDictionary` insert/remove or iteration are still missing symbols.
+- The Swift empty-collection singletons (`__swiftEmptyArrayStorage`,
+  `__swiftEmptyDictionarySingleton`, `__swiftEmptySetSingleton`) are real empty
+  storage objects with pinned refcounts; initializing a collection from `[:]`
+  or `[]` and only reading it works, but mutating it goes through the still
+  missing `_NativeDictionary`/`_SetStorage` mutation symbols (`ensureUnique`,
+  `copy/resize`, `makeIterator`).
 - Imported Swift value-type metadata is synthesized from a small layout table
   (`swift_value_layout` in `crates/i2d64-hle/src/swift.rs`) because
   libswiftCore/libswiftFoundation/libswiftDispatch are HLE-backed. Struct/enum

@@ -745,6 +745,14 @@ impl ObjCState {
 /// requested during Mach-O binding (`_OBJC_CLASS_$_*`, `_OBJC_METACLASS_$_*`, `_NS*`, `_UI*`, `_kCF*`).
 pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Option<GuestUSize> {
     let clean = symbol.strip_prefix('_').unwrap_or(symbol);
+    // Swift stdlib global singletons are imported as data symbols; the guest
+    // loads the bound address and treats it as the object itself. They must be
+    // real objects, not missing-symbol code stubs (their "+0x10 count" would
+    // read instruction bytes and make an empty dictionary literal iterate
+    // garbage).
+    if let Some(addr) = crate::swift::resolve_empty_singleton(env, clean) {
+        return Some(addr);
+    }
     if let Some(cls_name) = clean.strip_prefix("OBJC_CLASS_$_") {
         if cls_name.is_empty() {
             return None;

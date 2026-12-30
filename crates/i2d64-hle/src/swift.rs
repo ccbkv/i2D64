@@ -38,6 +38,9 @@ const SIPHASH_V3: u64 = 0x7465_6462_7974_6573;
 pub struct SwiftState {
     /// `Hasher._executionSeed`: mixed into every hasher the process creates.
     pub execution_seed: (u64, u64),
+    /// Lazily built `__swiftEmptyArrayStorage`, `__swiftEmptyDictionarySingleton`
+    /// and `__swiftEmptySetSingleton` objects (index 0/1/2; 0 = not built).
+    pub empty_singletons: [GuestUSize; 3],
 }
 
 impl Default for SwiftState {
@@ -50,6 +53,7 @@ impl SwiftState {
     pub fn new() -> SwiftState {
         SwiftState {
             execution_seed: process_seed(),
+            empty_singletons: [0; 3],
         }
     }
 
@@ -57,6 +61,7 @@ impl SwiftState {
     pub fn with_seed(seed: (u64, u64)) -> SwiftState {
         SwiftState {
             execution_seed: seed,
+            empty_singletons: [0; 3],
         }
     }
 }
@@ -2731,6 +2736,86 @@ pub fn s_swift_dictionary_storage_allocate(_env: &mut Environment, regs: &mut Re
     regs.set_ret_int(storage);
 }
 
+/// Resolve the Swift stdlib's empty-collection singletons. They are imported
+/// as data symbols and the guest treats the bound address as the object
+/// itself (count at +0x10); returning a missing-symbol code stub made an
+/// empty dictionary literal read instruction bytes as a count and iterate
+/// garbage.
+pub fn resolve_empty_singleton(env: &mut Environment, symbol: &str) -> Option<GuestUSize> {
+    let name = symbol.trim_start_matches('_');
+    let index = match name {
+        "swiftEmptyArrayStorage" => 0,
+        "swiftEmptyDictionarySingleton" => 1,
+        "swiftEmptySetSingleton" => 2,
+        _ => return None,
+    };
+    let cached = crate::state(env).swift.empty_singletons[index];
+    if cached != 0 {
+        return Some(cached);
+    }
+    let obj = match index {
+        0 => build_empty_array_storage(),
+        1 => build_swift_string_dictionary(env, &[]),
+        _ => build_empty_set_singleton(),
+    };
+    if obj == 0 {
+        return None;
+    }
+    crate::state(env).swift.empty_singletons[index] = obj;
+    // The stdlib singletons are immortal; keep their refcounts far from zero
+    // so HLE retain/release arithmetic never drops them.
+    arc_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(obj, (1 << 30, 1 << 30));
+    Some(obj)
+}
+
+/// `__swiftEmptyArrayStorage`: `_ContiguousArrayStorage` header only — count 0
+/// at +0x10, capacity 0 at +0x18 (elements start at +0x20).
+fn build_empty_array_storage() -> GuestUSize {
+    let obj = i2d64_core::memory::guest_malloc(0x20).to_bits();
+    if obj == 0 {
+        return 0;
+    }
+    unsafe {
+        crate::guest_zero(obj, 0x20);
+        crate::guest_write_u64(obj, dummy_for(b"__EmptyArrayStorage"));
+        crate::guest_write_u64(obj + 8, 0x0000_0001_0000_0001);
+        crate::guest_write_u64(obj + 0x10, 0);
+        crate::guest_write_u64(obj + 0x18, 0);
+    }
+    obj
+}
+
+/// `__swiftEmptySetSingleton`: the Swift 5.9 set storage header (count, scale,
+/// seed, elements pointer, inline bitmap) with every bucket bit clear. The
+/// dictionary-layout slots are kept zeroed as well so a lookup on the empty
+/// set never finds a key.
+fn build_empty_set_singleton() -> GuestUSize {
+    let bucket_count = 2usize;
+    let stride = 64usize;
+    let storage = i2d64_core::memory::guest_malloc(0x48).to_bits();
+    let elements = i2d64_core::memory::guest_malloc((bucket_count * stride) as u64).to_bits();
+    let spare = i2d64_core::memory::guest_malloc((bucket_count * stride) as u64).to_bits();
+    if storage == 0 || elements == 0 || spare == 0 {
+        return 0;
+    }
+    unsafe {
+        crate::guest_zero(storage, 0x48);
+        crate::guest_zero(elements, bucket_count * stride);
+        crate::guest_zero(spare, bucket_count * stride);
+        crate::guest_write_u64(storage, dummy_for(b"__EmptySetStorage"));
+        crate::guest_write_u64(storage + 8, 0x0000_0001_0000_0001);
+        crate::guest_write_u64(storage + 0x10, 0);
+        crate::guest_write(storage + 0x20, &[1u8]); // scale: 2 buckets
+        crate::guest_write_u64(storage + 0x28, 0);
+        crate::guest_write_u64(storage + 0x30, elements);
+        crate::guest_write_u64(storage + 0x38, spare);
+    }
+    storage
+}
+
 /// `Swift.CommandLine.argc` — the emulated process has one argument
 /// ("bili-universal").
 pub fn s_swift_commandline_argc(_env: &mut Environment, regs: &mut Regs) {
@@ -4550,6 +4635,44 @@ mod tests {
         assert_eq!(
             unsafe { crate::guest_read_u64(values + bucket * 8) },
             0xdead_beef
+        );
+    }
+
+    #[test]
+    fn empty_collection_singletons_are_real_zero_count_objects() {
+        let mut env = Environment::new(Settings::default());
+        let array = resolve_empty_singleton(&mut env, "_swiftEmptyArrayStorage")
+            .expect("empty array storage");
+        assert_eq!(
+            unsafe { crate::guest_read_u64(array + 0x10) },
+            0,
+            "empty array count"
+        );
+        let dict = resolve_empty_singleton(&mut env, "_swiftEmptyDictionarySingleton")
+            .expect("empty dictionary singleton");
+        assert_eq!(
+            unsafe { crate::guest_read_u64(dict + 0x10) },
+            0,
+            "empty dictionary count"
+        );
+        let set = resolve_empty_singleton(&mut env, "_swiftEmptySetSingleton")
+            .expect("empty set singleton");
+        assert_eq!(
+            unsafe { crate::guest_read_u64(set + 0x10) },
+            0,
+            "empty set count"
+        );
+        // Cached per HLE state.
+        assert_eq!(
+            resolve_empty_singleton(&mut env, "_swiftEmptyArrayStorage"),
+            Some(array)
+        );
+        // Unknown names are left to the normal resolution path.
+        assert!(resolve_empty_singleton(&mut env, "somethingElse").is_none());
+        // The dynamic-variable hook returns the object for the data symbol.
+        assert_eq!(
+            crate::objc::resolve_dynamic_hle_variable(&mut env, "__swiftEmptyArrayStorage"),
+            Some(array)
         );
     }
 }
