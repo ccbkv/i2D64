@@ -4954,6 +4954,8 @@ mod tests {
     #[test]
     fn optional_metadata_accessor_appends_a_tag_to_plain_values() {
         let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("host pool");
+        crate::register_all(&mut env);
         let wrapped =
             synthetic_value_metadata(&mut env, "test-wrapped", 16, 8, SWIFT_METADATA_KIND_STRUCT)
                 .expect("wrapped metadata");
