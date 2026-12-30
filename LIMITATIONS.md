@@ -178,6 +178,12 @@ clearly — nothing silently fakes success (unless the opt-in
   or `[]` and only reading it works, but mutating it goes through the still
   missing `_NativeDictionary`/`_SetStorage` mutation symbols (`ensureUnique`,
   `copy/resize`, `makeIterator`).
+- `Optional<Wrapped>` metadata is synthesized from the wrapped metadata's VWT
+  (extra inhabitants present: same layout; otherwise one appended tag byte).
+  A wrapped type whose metadata is an HLE dummy without a usable VWT falls
+  back to a one-word optional, so optionals of larger value types seen through
+  such metadata can be undersized. String/NSString bridging only covers
+  content HLE can read through `read_nsstring`.
 - Imported Swift value-type metadata is synthesized from a small layout table
   (`swift_value_layout` in `crates/i2d64-hle/src/swift.rs`) because
   libswiftCore/libswiftFoundation/libswiftDispatch are HLE-backed. Struct/enum

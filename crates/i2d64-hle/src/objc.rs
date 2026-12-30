@@ -2180,6 +2180,33 @@ pub fn s_objc_opt_self(_env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_objc_opt_class(env: &mut Environment, regs: &mut Regs) {
+    // Real libobjc's fast path is `[obj class]`: for a class (or metaclass)
+    // object it returns the object itself, not its isa. Returning the
+    // metaclass here made a `while (cls != objc_opt_class(SomeClass))` loop
+    // walk past the class into NSObject and spin on a nil superclass.
+    let obj = regs.arg_int(0);
+    if obj == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    {
+        let state = crate::state(env);
+        if state.objc.ptr_to_class.contains_key(&obj) {
+            regs.set_ret_int(obj);
+            return;
+        }
+        if !state.objc.objects.contains_key(&obj) {
+            // Untracked guest class object (e.g. from an app image): if its
+            // isa is a metaclass, `[obj class]` returns the object itself.
+            // SAFETY: obj is a guest pointer whose isa word is readable (an
+            // untracked/undefined pointer reads through the null-fill path).
+            let isa = unsafe { crate::guest_read_u64(obj) };
+            if let Some((_, true)) = state.objc.ptr_to_class.get(&isa) {
+                regs.set_ret_int(obj);
+                return;
+            }
+        }
+    }
     s_object_getClass(env, regs);
 }
 
@@ -4540,5 +4567,34 @@ mod get_class_hook_tests {
         // SAFETY: out-cell written by the handler.
         assert_eq!(unsafe { guest_read_u64(out) }, hook);
         assert_eq!(crate::state(&mut env).objc.get_class_hook, 0);
+    }
+
+    #[test]
+    fn objc_opt_class_returns_class_objects_themselves() {
+        let mut env = Environment::new(Settings::default());
+        let cls = crate::state(&mut env)
+            .objc
+            .ensure_class("OptClassTest", Some("NSObject"));
+        let meta = crate::state(&mut env)
+            .objc
+            .classes
+            .get("OptClassTest")
+            .map(|c| c.metaclass_ptr)
+            .unwrap_or(0);
+        assert_ne!(cls, 0);
+        assert_ne!(meta, 0);
+        let mut regs = Regs::new();
+        regs.x[0] = cls;
+        s_objc_opt_class(&mut env, &mut regs);
+        assert_eq!(regs.x[0], cls, "[Class class] is the class itself");
+        let mut regs = Regs::new();
+        regs.x[0] = meta;
+        s_objc_opt_class(&mut env, &mut regs);
+        assert_eq!(regs.x[0], meta, "[Metaclass class] is the metaclass itself");
+        // object_getClass keeps returning the metaclass for a class object.
+        let mut regs = Regs::new();
+        regs.x[0] = cls;
+        s_object_getClass(&mut env, &mut regs);
+        assert_eq!(regs.x[0], meta);
     }
 }

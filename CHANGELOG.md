@@ -1,3 +1,46 @@
+## Round 77 — the three symbols from the auto-stub run, and `objc_opt_class`
+
+The auto-stub run (log reached 6 GB because the session was started with
+Logging = Verbose, which prints every HLE call) reached `UIApplicationMain`
+(delegate `BiliAppDelegate`) and never crashed. Its whole run auto-stubbed
+only three symbols; all three are now implemented:
+
+- `$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ`
+  (`String._unconditionallyBridgeFromObjectiveC(_: NSString?) -> String`):
+  reads the HLE NSString (`read_nsstring`) and returns the 16-byte Swift
+  String in x0/x1; nil (`NSString?`) yields the empty string.
+- `$sSqMa` (`Optional<Wrapped>` metadata accessor, x0 = MetadataRequest,
+  x1 = Wrapped metadata): returns an enum metadata whose size comes from the
+  wrapped value's VWT. If the wrapped VWT advertises extra inhabitants
+  (classes/ObjC refs, String/Array/Dictionary/Set and other spare-bit value
+  types) the tag reuses one and the size is unchanged; otherwise one tag byte
+  is appended (stride rounded up to the wrapped alignment). Unknown/nil
+  wrapped metadata falls back to one word. The sugared stdlib accessors
+  `$sSaMa` (Array), `$sSDMa` (Dictionary) and `$sShMa` (Set) now resolve to
+  8-byte struct metadata. Metadata cache switched from `&'static str` keys to
+  `String` keys so per-wrapped-type Optional metadata can be cached.
+- `$ss18_DictionaryStorageC4copy8originalAByxq_Gs05__RawaB0C_tFZ`
+  (`_DictionaryStorage.copy(original:)`): like `resize`, the guest's
+  specialized copy caller re-inserts the original entries itself; the handler
+  returns a fresh empty storage sized for `max(original capacity, count + 1)`
+  with the original's hash seed.
+- **`objc_opt_class` semantics fix** (the run's log tail revealed an infinite
+  loop after `UIApplicationMain`): libobjc's fast path is `[obj class]`, so
+  for a class (or metaclass) object it returns the object itself. HLE was
+  delegating to `object_getClass`, returning the metaclass for class objects.
+  A property-introspection loop (`class_copyPropertyList`,
+  `class_getSuperclass`, stopping at `objc_opt_class([BFCPreferences class])`)
+  therefore walked past `BFCPreferences` into `NSObject`, then nil, and spun
+  forever (`class_getSuperclass(0)`, `class_copyPropertyList(0)`). The handler
+  now returns class/metaclass pointers unchanged and keeps
+  `object_getClass` returning the metaclass.
+- Tests: String bridge from NSString (text + nil), dictionary storage copy
+  (empty, seed/capacity preserved, bitmap clear, original untouched), Optional
+  metadata accessor (16-byte payload -> 17/24 stride; fallback one word), and
+  `objc_opt_class` on class/metaclass vs `object_getClass`.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt.
+
 ## Round 76 — `_DictionaryStorage.resize` and the storage capacity field
 
 Stop: `missing:_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ`

@@ -1938,6 +1938,8 @@ pub fn s_swift_custom_string_convertible_description(env: &mut Environment, regs
 const SWIFT_VWT_LEN: GuestUSize = 0x58;
 /// Offset of `size` in a value witness table.
 const SWIFT_VWT_SIZE_OFFSET: GuestUSize = 0x40;
+/// Offset of `extraInhabitantCount` in a value witness table.
+const SWIFT_VWT_EXTRA_INHABITANTS_OFFSET: GuestUSize = 0x54;
 /// `MetadataKind` for a Swift struct.
 const SWIFT_METADATA_KIND_STRUCT: u64 = 1;
 /// `MetadataKind` for a Swift enum.
@@ -1957,9 +1959,9 @@ const SWIFT_VWT_STORE_ENUM_TAG: &str = "i2d64_swift_vwt_store_enum_tag";
 
 /// Stable metadata per synthesized type name.
 fn struct_metadata_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<&'static str, GuestUSize>> {
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, GuestUSize>> {
     static TABLE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<&'static str, GuestUSize>>,
+        std::sync::Mutex<std::collections::HashMap<String, GuestUSize>>,
     > = std::sync::OnceLock::new();
     TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -2044,7 +2046,7 @@ pub fn s_swift_vwt_store_enum_tag(_env: &mut Environment, regs: &mut Regs) {
 /// point.
 fn synthetic_struct_metadata(
     env: &mut Environment,
-    key: &'static str,
+    key: &str,
     size: GuestUSize,
     align: GuestUSize,
 ) -> Option<GuestUSize> {
@@ -2055,7 +2057,7 @@ fn synthetic_struct_metadata(
 /// (1 = struct, 2 = enum).
 fn synthetic_value_metadata(
     env: &mut Environment,
-    key: &'static str,
+    key: &str,
     size: GuestUSize,
     align: GuestUSize,
     kind: u64,
@@ -2112,7 +2114,7 @@ fn synthetic_value_metadata(
     struct_metadata_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, metadata);
+        .insert(key.to_string(), metadata);
     Some(metadata)
 }
 
@@ -2178,6 +2180,10 @@ fn swift_value_layout(mangling: &str) -> (GuestUSize, GuestUSize) {
             1,
             1,
         ),
+        // Sugared stdlib generic types (their accessors are `$sSaMa` etc.).
+        ("Sa", 8, 8), // Array: one storage pointer
+        ("SD", 8, 8), // Dictionary: one storage pointer
+        ("Sh", 8, 8), // Set: one storage pointer
     ];
     match TABLE.iter().find(|(name, _, _)| *name == mangling) {
         Some((_, size, align)) => (*size, *align),
@@ -2196,7 +2202,13 @@ pub fn family_resolve(name: &str) -> Option<HostFn> {
     if !clean.starts_with("$s") {
         return None;
     }
+    if clean == "$sSqMa" {
+        return Some(s_swift_optional_metadata);
+    }
     if clean.ends_with("VMa") || clean.ends_with("OMa") {
+        return Some(s_swift_generic_type_metadata);
+    }
+    if matches!(clean, "$sSaMa" | "$sSDMa" | "$sShMa") {
         return Some(s_swift_generic_type_metadata);
     }
     None
@@ -2224,10 +2236,7 @@ pub fn s_swift_generic_type_metadata(env: &mut Environment, regs: &mut Regs) {
     } else {
         SWIFT_METADATA_KIND_STRUCT
     };
-    // The metadata cache is keyed by `&'static str`; leak one short string per
-    // accessor (bounded by the number of imported accessors).
-    let key: &'static str = Box::leak(clean.to_string().into_boxed_str());
-    match synthetic_value_metadata(env, key, size, align, kind) {
+    match synthetic_value_metadata(env, clean, size, align, kind) {
         Some(metadata) => {
             regs.x[0] = metadata;
             regs.x[1] = 0; // MetadataState::complete
@@ -2236,6 +2245,55 @@ pub fn s_swift_generic_type_metadata(env: &mut Environment, regs: &mut Regs) {
             i2d64_log::log_once!(
                 "[swift] metadata accessor {clean}: could not build metadata (no host trampolines?); returning incomplete metadata"
             );
+            regs.x[0] = 0;
+            regs.x[1] = 0xff;
+        }
+    }
+}
+
+/// Layout of `Optional<Wrapped>`: if the wrapped type has extra inhabitants
+/// (a class/ObjC reference, or a value with spare bit patterns such as
+/// String/Array/Dictionary/Set), the `.none` tag uses one of them and the
+/// optional keeps the wrapped layout; otherwise a tag byte is appended.
+fn optional_layout(wrapped: GuestUSize) -> (GuestUSize, GuestUSize) {
+    if wrapped < 0x10000 {
+        // Unknown wrapped metadata (nil or an HLE stub): assume one word.
+        return (8, 8);
+    }
+    if let Some(vwt) = swift_read_u64(wrapped - 8) {
+        if vwt >= 0x10000 {
+            if let Some(size) = swift_read_u64(vwt + SWIFT_VWT_SIZE_OFFSET) {
+                // SAFETY: the value witness table is in guest memory.
+                let flags = unsafe { crate::guest_read_u32(vwt + SWIFT_VWT_FLAGS_OFFSET) };
+                // SAFETY: as above.
+                let extra =
+                    unsafe { crate::guest_read_u32(vwt + SWIFT_VWT_EXTRA_INHABITANTS_OFFSET) };
+                let align = ((flags as GuestUSize) & 0xffff) + 1;
+                if size > 0 && size <= 4096 && align.is_power_of_two() && align <= 4096 {
+                    if extra > 0 {
+                        return (size, align);
+                    }
+                    return (size + 1, align);
+                }
+            }
+        }
+    }
+    (16, 8)
+}
+
+/// `Swift.Optional<Wrapped>` metadata accessor (`$sSqMa`): x0 =
+/// MetadataRequest, x1 = Wrapped metadata; the metadata returns in x0 and the
+/// request response in x1.
+pub fn s_swift_optional_metadata(env: &mut Environment, regs: &mut Regs) {
+    let wrapped = regs.x[1];
+    let (size, align) = optional_layout(wrapped);
+    let key = format!("Sq:{wrapped:#x}");
+    match synthetic_value_metadata(env, &key, size, align, SWIFT_METADATA_KIND_ENUM) {
+        Some(metadata) => {
+            regs.x[0] = metadata;
+            regs.x[1] = 0; // MetadataState::complete
+        }
+        None => {
             regs.x[0] = 0;
             regs.x[1] = 0xff;
         }
@@ -2766,6 +2824,27 @@ pub fn s_swift_dictionary_storage_resize(env: &mut Environment, regs: &mut Regs)
     regs.set_ret_int(new_swift_dictionary_storage(capacity, metatype, seed));
 }
 
+/// `Swift._DictionaryStorage.copy(original:)`: x0 = original storage, x20 =
+/// Self metatype. The guest's specialized copy caller re-inserts the original
+/// entries into the returned storage itself, so it starts empty with the
+/// original's seed and enough capacity for the original's entries.
+pub fn s_swift_dictionary_storage_copy(env: &mut Environment, regs: &mut Regs) {
+    let original = regs.x[0];
+    let metatype = if regs.x[20] >= 0x10000 { regs.x[20] } else { 0 };
+    let (capacity, seed) = if original >= 0x10000 && env.memory.is_mapped(original + 0x10, 0x10) {
+        // SAFETY: the original storage header is mapped guest memory.
+        let count = unsafe { crate::guest_read_u64(original + 0x10) } as usize;
+        // SAFETY: as above.
+        let capacity = unsafe { crate::guest_read_u64(original + 0x18) } as usize;
+        // SAFETY: as above.
+        let seed = unsafe { crate::guest_read_u64(original + 0x28) };
+        (capacity.max(count + 1), seed)
+    } else {
+        (4, 0)
+    };
+    regs.set_ret_int(new_swift_dictionary_storage(capacity, metatype, seed));
+}
+
 /// Resolve the Swift stdlib's empty-collection singletons. They are imported
 /// as data symbols and the guest treats the bound address as the object
 /// itself (count at +0x10); returning a missing-symbol code stub made an
@@ -2876,6 +2955,24 @@ pub fn s_swift_string_bridge_to_objectivec(env: &mut Environment, regs: &mut Reg
         .objc
         .alloc_nsstring(&String::from_utf8_lossy(&text));
     regs.set_ret_int(ns);
+}
+
+/// `(extension in Foundation): String._unconditionallyBridgeFromObjectiveC(_: NSString?) -> String`.
+/// x0 = NSString? (nil allowed); the 16-byte String value returns in x0/x1.
+pub fn s_swift_string_bridge_from_objectivec(env: &mut Environment, regs: &mut Regs) {
+    let text = if regs.x[0] >= 0x10000 {
+        crate::state(env).objc.read_nsstring(regs.x[0])
+    } else {
+        None
+    };
+    let words = match text.as_deref() {
+        Some(text) if !text.is_empty() => {
+            swift_string_words(text.as_bytes()).unwrap_or_else(swift_empty_string_words)
+        }
+        _ => swift_empty_string_words(),
+    };
+    regs.x[0] = words[0];
+    regs.x[1] = words[1];
 }
 
 /// `DispatchQueue.WorkItemFlags.barrier` — OptionSet rawValue `1 << 0`,
@@ -3038,6 +3135,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push((
         "$ss18_DictionaryStorageC8allocate8capacityAByxq_GSi_tFZ",
         s_swift_dictionary_storage_allocate,
+    ));
+    table.push((
+        "$ss18_DictionaryStorageC4copy8originalAByxq_Gs05__RawaB0C_tFZ",
+        s_swift_dictionary_storage_copy,
     ));
     table.push((
         "$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ",
@@ -3274,6 +3375,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push((
         "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF",
         s_swift_string_bridge_to_objectivec,
+    ));
+    table.push((
+        "$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ",
+        s_swift_string_bridge_from_objectivec,
     ));
     table.push((
         "$s8Dispatch0A13WorkItemFlagsV7barrierACvgZ",
@@ -4767,6 +4872,130 @@ mod tests {
             unsafe { crate::guest_read_u64(original + 0x28) },
             0x1234_5678,
             "resize is non-destructive; the guest clears/moves the old table"
+        );
+    }
+
+    #[test]
+    fn string_bridge_from_nsstring_keeps_the_text() {
+        let mut env = Environment::new(Settings::default());
+        let ns = crate::state(&mut env).objc.alloc_nsstring("hello 世界");
+        let mut regs = Regs::new();
+        regs.x[0] = ns;
+        s_swift_string_bridge_from_objectivec(&mut env, &mut regs);
+        assert_eq!(
+            swift_string_contents(&mut env, regs.x[0], regs.x[1]).unwrap(),
+            "hello 世界".as_bytes()
+        );
+        // A nil NSString? bridges to the empty string.
+        let mut regs = Regs::new();
+        s_swift_string_bridge_from_objectivec(&mut env, &mut regs);
+        assert_eq!(
+            swift_string_contents(&mut env, regs.x[0], regs.x[1]).unwrap(),
+            b""
+        );
+    }
+
+    #[test]
+    fn dictionary_storage_copy_is_empty_with_the_original_capacity_and_seed() {
+        let mut env = Environment::new(Settings::default());
+        let meta = dummy_for(b"storage-meta");
+        let mut regs = Regs::new();
+        regs.x[0] = 4;
+        regs.x[20] = meta;
+        s_swift_dictionary_storage_allocate(&mut env, &mut regs);
+        let original = regs.x[0];
+        assert_ne!(original, 0);
+        unsafe {
+            crate::guest_write_u64(original + 0x10, 2); // count
+            crate::guest_write_u64(original + 0x28, 0xabcd); // seed
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = original;
+        regs.x[20] = meta;
+        s_swift_dictionary_storage_copy(&mut env, &mut regs);
+        let copy = regs.x[0];
+        assert_ne!(copy, 0);
+        assert_ne!(copy, original);
+        assert_eq!(unsafe { crate::guest_read_u64(copy) }, meta);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(copy + 0x10) },
+            0,
+            "the guest re-inserts the entries itself"
+        );
+        assert_eq!(
+            unsafe { crate::guest_read_u64(copy + 0x28) },
+            0xabcd,
+            "seed preserved"
+        );
+        let scale = unsafe { crate::guest_read_u64(copy + 0x20) } & 0xff;
+        let bucket_count = 1u64 << scale;
+        assert!(
+            bucket_count >= 8,
+            "must fit the original capacity of 6 entries"
+        );
+        assert_eq!(
+            unsafe { crate::guest_read_u64(copy + 0x18) },
+            bucket_count * 3 / 4
+        );
+        for word in 0..bucket_count.div_ceil(64) {
+            assert_eq!(
+                unsafe { crate::guest_read_u64(copy + 0x40 + word * 8) },
+                0,
+                "new bitmap starts empty"
+            );
+        }
+        assert_eq!(
+            unsafe { crate::guest_read_u64(original + 0x10) },
+            2,
+            "the original storage is untouched"
+        );
+    }
+
+    #[test]
+    fn optional_metadata_accessor_appends_a_tag_to_plain_values() {
+        let mut env = Environment::new(Settings::default());
+        let wrapped =
+            synthetic_value_metadata(&mut env, "test-wrapped", 16, 8, SWIFT_METADATA_KIND_STRUCT)
+                .expect("wrapped metadata");
+        let handler = family_resolve("_$sSqMa").expect("Optional metadata accessor");
+        let idx = env.dyld.register("_$sSqMa", handler);
+        let mut regs = Regs::new();
+        regs.x[0] = 0; // MetadataRequest::complete
+        regs.x[1] = wrapped;
+        env.current_dispatch_index = idx;
+        handler(&mut env, &mut regs);
+        env.current_dispatch_index = 0;
+        assert_eq!(regs.x[1], 0, "metadata is complete");
+        let metadata = regs.x[0];
+        assert_ne!(metadata, 0);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(metadata) },
+            SWIFT_METADATA_KIND_ENUM
+        );
+        let vwt = unsafe { crate::guest_read_u64(metadata - 8) };
+        assert_eq!(
+            unsafe { crate::guest_read_u64(vwt + SWIFT_VWT_SIZE_OFFSET) },
+            17,
+            "16-byte payload plus one tag byte"
+        );
+        assert_eq!(
+            unsafe { crate::guest_read_u64(vwt + SWIFT_VWT_SIZE_OFFSET + 8) },
+            24,
+            "tagged value stride"
+        );
+
+        // Unknown wrapped metadata falls back to a one-word optional.
+        let mut regs = Regs::new();
+        env.current_dispatch_index = idx;
+        handler(&mut env, &mut regs);
+        env.current_dispatch_index = 0;
+        let metadata = regs.x[0];
+        assert_ne!(metadata, 0);
+        let vwt = unsafe { crate::guest_read_u64(metadata - 8) };
+        assert_eq!(
+            unsafe { crate::guest_read_u64(vwt + SWIFT_VWT_SIZE_OFFSET) },
+            8,
+            "fallback optional is one word"
         );
     }
 }
