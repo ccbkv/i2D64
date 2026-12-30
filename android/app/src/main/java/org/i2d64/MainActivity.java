@@ -346,10 +346,20 @@ public final class MainActivity extends Activity {
                 LogsScreen.setLastSessionLogs(data.getStringExtra(EmulatorActivity.EXTRA_LOGS));
                 showCrashHandlerDialog(this, data.getStringExtra(EmulatorActivity.EXTRA_CRASH));
             } else {
-                LogsScreen.setLastSessionLogs(null);
+                // The :game process died without returning a report (Rust
+                // panic/abort, native fault, OOM kill, ...). Pull the last
+                // session log / crash.log from disk so the dialog and the
+                // Logs tab are self-contained.
+                String logs = NativeBridge.getLogs();
+                if (logs != null && logs.length() > 512_000) {
+                    logs = logs.substring(logs.length() - 512_000);
+                }
+                LogsScreen.setLastSessionLogs(logs);
                 showCrashHandlerDialog(this,
                         "Game\tThe Android game process ended unexpectedly"
-                        + "\tLook for the i2D64, AndroidRuntime and libc entries in Android logcat.");
+                        + "\tThe :game process died before reporting a guest crash; the last session log"
+                        + " / crash.log follows. Also check logcat for i2D64, AndroidRuntime and libc."
+                        + "\n\n" + (logs == null ? "" : logs));
             }
             return;
         }
