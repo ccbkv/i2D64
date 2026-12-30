@@ -166,8 +166,12 @@ clearly — nothing silently fakes success (unless the opt-in
   4096) because the element strides are not stored in the storage's header and
   guest code uses its own compile-time strides. The storage layout matches
   Swift 5.9's inlined lookup (count, scale, seed, keys, values, inline bucket
-  bitmap); mutation paths that need `_DictionaryStorage.copy/resize/convert`,
-  `_NativeDictionary` insert/remove or iteration are still missing symbols.
+  bitmap) and its capacity field at +0x18 (3/4 of the bucket count).
+  `_DictionaryStorage.resize(original:capacity:move:)` returns an empty
+  storage carrying the original's seed because the guest's specialized caller
+  re-inserts the old entries itself; mutation paths that need
+  `_DictionaryStorage.copy/convert`, `_NativeDictionary` insert/remove or
+  iteration are still missing symbols.
 - The Swift empty-collection singletons (`__swiftEmptyArrayStorage`,
   `__swiftEmptyDictionarySingleton`, `__swiftEmptySetSingleton`) are real empty
   storage objects with pinned refcounts; initializing a collection from `[:]`

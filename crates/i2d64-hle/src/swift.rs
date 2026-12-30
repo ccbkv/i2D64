@@ -2636,7 +2636,7 @@ fn build_swift_string_dictionary(
         crate::guest_write_u64(storage, dummy_for(b"__DictionaryStorage"));
         crate::guest_write_u64(storage + 8, 0x0000_0001_0000_0001);
         crate::guest_write_u64(storage + 0x10, count as u64);
-        crate::guest_write_u64(storage + 0x18, 0);
+        crate::guest_write_u64(storage + 0x18, (bucket_count * 3 / 4) as u64);
         crate::guest_write(storage + 0x20, &[scale]);
         crate::guest_write_u64(storage + 0x28, 0); // hash seed
         crate::guest_write_u64(storage + 0x30, keys);
@@ -2682,25 +2682,15 @@ fn build_swift_string_dictionary(
     storage
 }
 
-/// `Swift._DictionaryStorage.allocate(capacity:)` — a class static method, so
-/// `Self` (the class metatype) arrives in x20 (swiftself) and the capacity in
-/// x0; the new storage object is returned in x0.
-///
-/// The header follows the Swift 5.9 `_DictionaryStorage` layout the app's
-/// inlined lookups read: count +0x10, scale (u8) +0x20, hash seed +0x28, keys
-/// pointer +0x30, values pointer +0x38, inline bucket bitmap at +0x40. The
-/// element strides are not stored anywhere — guest code uses compile-time
-/// strides — so the backing arrays are generously sized (64 bytes per bucket,
-/// 32 for capacities over 4096) and zeroed.
-pub fn s_swift_dictionary_storage_allocate(_env: &mut Environment, regs: &mut Regs) {
-    let capacity = (regs.x[0] as usize).min(1 << 20);
-    let metatype = if regs.x[20] >= 0x10000 {
-        regs.x[20]
-    } else if regs.x[1] >= 0x10000 {
-        regs.x[1]
-    } else {
-        0
-    };
+/// Allocate an empty Swift 5.9 `_DictionaryStorage`: count +0x10, capacity
+/// (max entries, 3/4 of the bucket count) +0x18, scale (u8) +0x20, hash seed
+/// +0x28, keys pointer +0x30, values pointer +0x38, inline bucket bitmap at
+/// +0x40. `metatype` becomes the object's isa. The element strides are not
+/// stored anywhere — guest code uses compile-time strides — so the backing
+/// arrays are generously sized (64 bytes per bucket, 32 for capacities over
+/// 4096) and zeroed.
+fn new_swift_dictionary_storage(capacity: usize, metatype: GuestUSize, seed: u64) -> GuestUSize {
+    let capacity = capacity.min(1 << 20);
     let mut scale: u8 = 2;
     let target = capacity.saturating_mul(2).max(4);
     while scale < 24 && (1usize << scale) < target {
@@ -2713,8 +2703,7 @@ pub fn s_swift_dictionary_storage_allocate(_env: &mut Environment, regs: &mut Re
     let keys = i2d64_core::memory::guest_malloc((bucket_count * stride) as u64).to_bits();
     let values = i2d64_core::memory::guest_malloc((bucket_count * stride) as u64).to_bits();
     if storage == 0 || keys == 0 || values == 0 {
-        regs.set_ret_int(0);
-        return;
+        return 0;
     }
     unsafe {
         crate::guest_zero(storage, 0x40 + bitmap_words * 8);
@@ -2723,9 +2712,9 @@ pub fn s_swift_dictionary_storage_allocate(_env: &mut Environment, regs: &mut Re
         crate::guest_write_u64(storage, metatype);
         crate::guest_write_u64(storage + 8, 0x0000_0001_0000_0001);
         crate::guest_write_u64(storage + 0x10, 0);
-        crate::guest_write_u64(storage + 0x18, 0);
+        crate::guest_write_u64(storage + 0x18, (bucket_count * 3 / 4) as u64);
         crate::guest_write(storage + 0x20, &[scale]);
-        crate::guest_write_u64(storage + 0x28, 0); // hash seed
+        crate::guest_write_u64(storage + 0x28, seed);
         crate::guest_write_u64(storage + 0x30, keys);
         crate::guest_write_u64(storage + 0x38, values);
     }
@@ -2733,7 +2722,48 @@ pub fn s_swift_dictionary_storage_allocate(_env: &mut Environment, regs: &mut Re
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(storage, (1, 1));
-    regs.set_ret_int(storage);
+    storage
+}
+
+/// `Swift._DictionaryStorage.allocate(capacity:)` — a class static method, so
+/// `Self` (the class metatype) arrives in x20 (swiftself) and the capacity in
+/// x0; the new storage object is returned in x0.
+pub fn s_swift_dictionary_storage_allocate(_env: &mut Environment, regs: &mut Regs) {
+    let capacity = (regs.x[0] as usize).min(1 << 20);
+    let metatype = if regs.x[20] >= 0x10000 {
+        regs.x[20]
+    } else if regs.x[1] >= 0x10000 {
+        regs.x[1]
+    } else {
+        0
+    };
+    regs.set_ret_int(new_swift_dictionary_storage(capacity, metatype, 0));
+}
+
+/// `Swift._DictionaryStorage.resize(original:capacity:move:)`: x0 = original
+/// storage, x1 = capacity (entries), x2 = move, x20 = Self metatype.
+///
+/// The guest's specialized resize caller re-inserts the original entries into
+/// the returned storage itself (hashing with the new storage's seed and
+/// reading the old storage's bitmap/keys/values); it then clears the old
+/// table when `move` is set. So the returned storage must start empty, with
+/// the original's hash seed and a proper capacity field.
+pub fn s_swift_dictionary_storage_resize(env: &mut Environment, regs: &mut Regs) {
+    let original = regs.x[0];
+    let capacity = (regs.x[1] as usize).min(1 << 20);
+    let metatype = if regs.x[20] >= 0x10000 {
+        regs.x[20]
+    } else if regs.x[3] >= 0x10000 {
+        regs.x[3]
+    } else {
+        0
+    };
+    let seed = if original != 0 && env.memory.is_mapped(original + 0x28, 8) {
+        unsafe { crate::guest_read_u64(original + 0x28) }
+    } else {
+        0
+    };
+    regs.set_ret_int(new_swift_dictionary_storage(capacity, metatype, seed));
 }
 
 /// Resolve the Swift stdlib's empty-collection singletons. They are imported
@@ -3008,6 +3038,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push((
         "$ss18_DictionaryStorageC8allocate8capacityAByxq_GSi_tFZ",
         s_swift_dictionary_storage_allocate,
+    ));
+    table.push((
+        "$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ",
+        s_swift_dictionary_storage_resize,
     ));
     // `(extension in Foundation): Swift.StringProtocol.components<A where
     // A: Swift.StringProtocol>(separatedBy: A) -> [Swift.String]`.
@@ -4580,10 +4614,14 @@ mod tests {
         assert_ne!(storage, 0);
         assert_eq!(unsafe { crate::guest_read_u64(storage) }, meta);
         assert_eq!(unsafe { crate::guest_read_u64(storage + 0x10) }, 0);
-        assert_eq!(unsafe { crate::guest_read_u64(storage + 0x18) }, 0);
         let scale = unsafe { crate::guest_read_u64(storage + 0x20) } & 0xff;
         assert!(scale >= 2, "two entries need at least four buckets");
         let bucket_count = 1u64 << scale;
+        assert_eq!(
+            unsafe { crate::guest_read_u64(storage + 0x18) },
+            bucket_count * 3 / 4,
+            "capacity field is 3/4 of the bucket count"
+        );
         assert_eq!(unsafe { crate::guest_read_u64(storage + 0x28) }, 0, "seed");
         assert_ne!(unsafe { crate::guest_read_u64(storage + 0x30) }, 0, "keys");
         assert_ne!(
@@ -4673,6 +4711,62 @@ mod tests {
         assert_eq!(
             crate::objc::resolve_dynamic_hle_variable(&mut env, "__swiftEmptyArrayStorage"),
             Some(array)
+        );
+    }
+
+    #[test]
+    fn dictionary_storage_resize_returns_an_empty_wider_storage() {
+        let mut env = Environment::new(Settings::default());
+        let meta = dummy_for(b"storage-meta");
+        let mut regs = Regs::new();
+        regs.x[0] = 2;
+        regs.x[20] = meta;
+        s_swift_dictionary_storage_allocate(&mut env, &mut regs);
+        let original = regs.x[0];
+        assert_ne!(original, 0);
+        // Give the original a recognizable seed; resize must carry it over.
+        unsafe { crate::guest_write_u64(original + 0x28, 0x1234_5678) };
+        let original_scale = unsafe { crate::guest_read_u64(original + 0x20) } & 0xff;
+
+        let mut regs = Regs::new();
+        regs.x[0] = original;
+        regs.x[1] = 8; // capacity
+        regs.x[2] = 1; // move
+        regs.x[20] = meta;
+        s_swift_dictionary_storage_resize(&mut env, &mut regs);
+        let resized = regs.x[0];
+        assert_ne!(resized, 0);
+        assert_ne!(resized, original);
+        assert_eq!(unsafe { crate::guest_read_u64(resized) }, meta);
+        assert_eq!(
+            unsafe { crate::guest_read_u64(resized + 0x10) },
+            0,
+            "the guest re-inserts the old entries itself"
+        );
+        assert_eq!(
+            unsafe { crate::guest_read_u64(resized + 0x28) },
+            0x1234_5678,
+            "seed preserved"
+        );
+        let scale = unsafe { crate::guest_read_u64(resized + 0x20) } & 0xff;
+        assert!(scale > original_scale, "8 entries need a wider table");
+        let bucket_count = 1u64 << scale;
+        assert_eq!(
+            unsafe { crate::guest_read_u64(resized + 0x18) },
+            bucket_count * 3 / 4
+        );
+        for word in 0..bucket_count.div_ceil(64) {
+            assert_eq!(
+                unsafe { crate::guest_read_u64(resized + 0x40 + word * 8) },
+                0,
+                "new bitmap starts empty"
+            );
+        }
+        // The original storage is untouched.
+        assert_eq!(
+            unsafe { crate::guest_read_u64(original + 0x28) },
+            0x1234_5678,
+            "resize is non-destructive; the guest clears/moves the old table"
         );
     }
 }

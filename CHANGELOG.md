@@ -1,3 +1,38 @@
+## Round 76 — `_DictionaryStorage.resize` and the storage capacity field
+
+Stop: `missing:_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ`
+at `bili-universal+0x5132d34`, a specialized dictionary insert/ensureUnique.
+Reading the surrounding code showed two things:
+
+- The storage's `+0x18` is the **capacity** (maximum entries): the guest's
+  insert path compares `count + 1` with `[storage + 0x18]` and resizes when
+  it exceeds. Round 74's `allocate` left `+0x18 = 0`, so every insert after
+  the first thought the table was full and called `resize(capacity: 1)`.
+- The guest's specialized resize caller re-inserts the old entries into the
+  returned storage itself (reading the old bitmap at +0x40 / scale at +0x20 /
+  keys at +0x30 / values at +0x38, hashing with the new storage's seed at
+  +0x28, then clearing the old table when `move` is set). `resize` therefore
+  has to return an empty storage sized for the requested capacity, carrying
+  over the original's hash seed.
+
+Implemented:
+
+- `new_swift_dictionary_storage(capacity, metatype, seed)`, shared by
+  `allocate` and `resize`: count 0, capacity = 3/4 of the bucket count at
+  +0x18, scale (u8) +0x20, hash seed +0x28, keys +0x30, values +0x38, zeroed
+  inline bucket bitmap +0x40.
+- `_DictionaryStorage.allocate(capacity:)` keeps seed 0;
+  `_DictionaryStorage.resize(original:capacity:move:)` (x0 = original, x1 =
+  capacity, x2 = move, x20 = Self metatype) preserves the original's seed.
+- `build_swift_string_dictionary` (NSDictionary bridge and the empty
+  dictionary singleton) now writes the same capacity field (3/4 of the bucket
+  count) instead of 0.
+- Tests: the allocate test checks the capacity field; a new resize test
+  verifies the result is empty, wider, keeps the seed, has a clear bitmap, and
+  leaves the original untouched.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` and rustfmt.
+
 ## Round 75 — Swift empty-collection singletons (`__swiftEmptyArrayStorage` etc.)
 
 After Round 74 the app got past the dictionary-literal builder and then trapped
