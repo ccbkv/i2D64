@@ -1695,6 +1695,14 @@ fn run_game_session(
                 tail.join(" -> ")
             }
         );
+        let tree = i2d64_hle::metal_vk::ui_tree_snapshot();
+        if !tree.is_empty() {
+            i2d64_log::log_info!("session ui tree:\n{tree}");
+        }
+        let blocked = i2d64_log::blocked_calls();
+        if !blocked.is_empty() {
+            i2d64_log::log_info!("session blocked: {}", blocked.join(" | "));
+        }
     });
     let app_dir = match i2d64_ipa::ensure_ipa_extracted(&source_path, &extract_root) {
         Ok(dir) => dir,

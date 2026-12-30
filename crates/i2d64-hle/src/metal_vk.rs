@@ -34,6 +34,61 @@ pub static SESSION_PAUSED: AtomicBool = AtomicBool::new(false);
 pub static SESSION_FRAME_PROGRESS: AtomicU64 = AtomicU64::new(0);
 pub static SESSION_GUEST_PRESENTED: AtomicBool = AtomicBool::new(false);
 
+struct UiTreeCache {
+    updated: Instant,
+    text: String,
+}
+
+/// Last compact snapshot of the guest's UIKit view hierarchy. Updated at most
+/// once a second from the frame loop and read by the Android heartbeat so a
+/// non-rendering app still shows what views/windows it built.
+static UI_TREE_SNAPSHOT: Mutex<Option<UiTreeCache>> = Mutex::new(None);
+
+pub fn ui_tree_snapshot() -> String {
+    UI_TREE_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|cache| cache.text.clone()))
+        .unwrap_or_default()
+}
+
+fn snapshot_ui_tree(gfx: &GraphicsState) {
+    let mut guard = UI_TREE_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = guard.as_ref() {
+        if cache.updated.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+    }
+    let mut views: Vec<&ViewNode> = gfx.views.values().collect();
+    views.sort_by_key(|view| view.obj);
+    let mut out = vec![format!(
+        "key_window={:#x} views={} splash_screens={}",
+        gfx.key_window,
+        views.len(),
+        gfx.splash_screens.len()
+    )];
+    for view in views.iter().take(24) {
+        let name: String = view.class_name.chars().take(60).collect();
+        let text: String = view.text.chars().take(24).collect();
+        out.push(format!(
+            "  {name} {:#x} ({:.0},{:.0} {:.0}x{:.0}) hidden={} bg_a={} text={text:?} image={} subviews={}",
+            view.obj,
+            view.x,
+            view.y,
+            view.w,
+            view.h,
+            view.hidden,
+            view.bg_color[3],
+            view.image_tex.is_some(),
+            view.subviews.len()
+        ));
+    }
+    *guard = Some(UiTreeCache {
+        updated: Instant::now(),
+        text: out.join("\n"),
+    });
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TouchInput {
     /// 0 = Began, 1 = Moved, 2 = Ended, 3 = Cancelled
@@ -5189,6 +5244,7 @@ pub fn composite_frame(env: &mut Environment) {
     let clear_col = gfx.clear_color;
     let draw_calls = gfx.draw_calls;
     let views = &gfx.views;
+    snapshot_ui_tree(gfx);
     let textures = &gfx.textures;
     let splash_count = gfx.splash_screens.len().min(2);
     let guest_has_rendered = draw_calls > 0;

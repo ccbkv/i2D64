@@ -1,3 +1,28 @@
+## Round 80 — UIKit view-tree snapshot in the heartbeat
+
+After the `dispatch_after` deadline fix the host-side timer spin is gone:
+HLE calls dropped from ~67k/s to ~0-11/s, and the only recurring work is the
+app's 5 s YYCache trim timer. `guest_presented` is still false, so the guest's
+UIKit hierarchy has no visible non-key-window content (background colour,
+text or image) and the emulator keeps showing the launch image. The app's main
+thread is idle in its run loop.
+
+To see what the app built (and whether a missing UIKit/Foundation selector is
+why nothing is visible), the 10 s heartbeat now also logs:
+
+- the UIKit view tree snapshot (`key_window`, view count, splash count, then up
+  to 24 views: class name, object, frame, hidden, background alpha, text,
+  image, subview count), refreshed at most once a second from
+  `composite_frame` (`metal_vk::ui_tree_snapshot`);
+- the recorded blocked HLE waits (`i2d64_log::blocked_calls`), if any.
+
+The per-selector "no implementation for +[Class sel] - returning nil" INFO
+lines (deduplicated once per selector) are now actually written to the session
+log with Logging=On (Round 78 fixed the level default), so the next session
+log lists every missing UIKit/Foundation method the app touched at startup.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline`; the snapshot code is rustfmt-clean.
+
 ## Round 79 — `dispatch_after` honors its deadline (splash-hang root cause)
 
 The new 90 s watchdog fired and produced the report: `guest_presented=false`,
