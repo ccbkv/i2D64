@@ -1,3 +1,45 @@
+## Round 84 — protocol introspection (Kotlin/Native runtime assert), CFRunLoopPerformBlock
+
+After Round 83 the Kotlin bootstrap actually runs: the last ObjC sends show
+`[KntrGripperComponentBooter createGripperComponentHolder] ->
+[KntrGripper_booterKt createGripperComponentHolder] -> [KntrBase class] ->
+...`. The guest then aborts with the Kotlin/Native runtime assert
+`unable to find method in Objective-C protocol`. The immediately preceding
+auto-stub is `_protocol_getMethodDescription` (returned 0). The protocol it
+queried is `HasKotlinObjCClassData`, whose required instance method
+`_kotlinObjCClassData` lives at `protocol_t + 24` in the image; the Kotlin
+runtime needs the `{SEL, types}` description to register its classes.
+(The `RUST PANIC` lines at `env.rs:1553` / `abi.rs:552` are the intentional
+panic-on-stop propagation of the guest abort, not a separate host bug.)
+
+Implemented in `objc.rs`:
+
+- `protocol_getMethodDescription` (search required/optional × instance/class
+  method lists, then inherited protocols; absolute and relative method-list
+  layouts) ([objc.rs:2071](<E:/Project/i2D64/crates/i2d64-hle/src/objc.rs#L2071>));
+- `protocol_copyMethodDescriptionList`, `protocol_getProperty`,
+  `protocol_copyPropertyList`/`protocol_copyPropertyList2`,
+  `protocol_copyProtocolList`, `protocol_isEqual`;
+- `class_copyProtocolList` (was returning an empty list),
+  `class_addProtocol` (was wired to `respondsToSelector`),
+  `protocol_conformsToProtocol` now follows protocol inheritance;
+- `objc_getProtocol` returns the real `protocol_t *` from a protocol registry
+  built while loading each image's `__objc_protolist` (unknown names keep the
+  old class-shaped stub);
+- `CFRunLoopPerformBlock` queues the block on the main queue
+  ([foundation.rs:2596](<E:/Project/i2D64/crates/i2d64-hle/src/foundation.rs#L2596>),
+  [dispatch_pthread.rs:138](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L138>));
+  previously an auto-stub;
+- `-[NSString stringByReplacingPercentEscapesUsingEncoding:]` decodes `%XX`
+  bytes as UTF-8.
+
+Still open: NSURLSession/GTMSessionFetcher HTTP stack,
+`-[BFCOnlineConfigPreferences configDict]`, and the
+`NSClassFromString` placeholder-class behaviour (`GTMSessionFetcher` itself
+has `+fetcherUserDefaults`; the "Factory" class does not exist statically).
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline`.
+
 ## Round 83 — inherited `+initialize` (Kotlin/Native), navigation/tab containers
 
 The second session log shows the Round 82 fix worked: the root view is now

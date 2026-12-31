@@ -121,6 +121,8 @@ pub struct ObjCState {
     pub initialized_classes: std::collections::HashSet<String>,
     /// Classes from `__objc_nlclslist` whose `+load` should run before `__mod_init_func`.
     pub pending_load_classes: Vec<String>,
+    /// Protocol name -> guest `protocol_t *` collected from loaded images.
+    pub protocols: HashMap<String, GuestUSize>,
     /// Block-backed IMPs created via `imp_implementationWithBlock`: stub symbol -> block ptr.
     pub imp_blocks: HashMap<String, GuestUSize>,
     /// `NSNotificationCenter` observers (selector-style registration).
@@ -277,6 +279,7 @@ impl ObjCState {
             cf_constant_strings: HashMap::new(),
             initialized_classes,
             pending_load_classes: Vec::new(),
+            protocols: HashMap::new(),
             imp_blocks: HashMap::new(),
             notif_observers: Vec::new(),
             notif_center: 0,
@@ -1041,6 +1044,33 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
                         .objc
                         .cf_constant_strings
                         .insert(cf_addr, text);
+                }
+            }
+        }
+    }
+
+    // 0b. Remember guest protocol objects by name (objc_getProtocol and the
+    //     protocol introspection APIs below need the real `protocol_t *`).
+    for seg_name in ["__DATA", "__DATA_CONST", "__AUTH", "__AUTH_CONST"] {
+        if let Some(sec) = macho_clone.section(seg_name, "__objc_protolist") {
+            let base = sec.addr.wrapping_add(slide as u64);
+            let count = (sec.size / 8) as usize;
+            for i in 0..count {
+                let slot = base + (i as GuestUSize) * 8;
+                if !env.memory.is_mapped(slot, 8) {
+                    continue;
+                }
+                let proto_ptr = unsafe { guest_read_u64(slot) };
+                if proto_ptr == 0 {
+                    continue;
+                }
+                let proto = strip_pac_preserve_scudo(proto_ptr) & !7;
+                if !env.memory.is_mapped(proto + 16, 1) {
+                    continue;
+                }
+                let name_ptr = strip_pac_preserve_scudo(unsafe { guest_read_u64(proto + 8) });
+                if let Some(name) = crate::guest_string_checked(env, name_ptr) {
+                    crate::state(env).objc.protocols.insert(name, proto);
                 }
             }
         }
@@ -2027,13 +2057,248 @@ pub fn s_protocol_getName(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_protocol_conformsToProtocol(env: &mut Environment, regs: &mut Regs) {
     // BOOL protocol_conformsToProtocol(Protocol *proto, Protocol *other)
-    let proto = guest_protocol_name(env, regs.arg_int(0));
-    let other = guest_protocol_name(env, regs.arg_int(1));
-    let conforms = match (proto, other) {
-        (Some(a), Some(b)) => a == b,
+    let proto = regs.arg_int(0);
+    let other = regs.arg_int(1);
+    let conforms = match guest_protocol_name(env, other) {
+        Some(name) if proto != 0 => protocol_inherits(env, proto, &name, 0),
         _ => false,
     };
     regs.set_ret_int(conforms as u64);
+}
+
+/// `struct objc_method_description protocol_getMethodDescription(Protocol *,
+/// SEL, BOOL isRequired, BOOL isInstance)`: returns {SEL, types} in x0/x1.
+pub fn s_protocol_getMethodDescription(env: &mut Environment, regs: &mut Regs) {
+    let protocol = regs.arg_int(0);
+    let sel = regs.arg_int(1);
+    let required = regs.arg_int(2) != 0;
+    let instance = regs.arg_int(3) != 0;
+    let name = crate::state(env).objc.sel_name(sel);
+    match protocol_method_types(env, protocol, &name, required, instance, 0) {
+        Some(types) => {
+            regs.x[0] = sel;
+            regs.x[1] = types;
+        }
+        None => {
+            regs.x[0] = 0;
+            regs.x[1] = 0;
+        }
+    }
+}
+
+/// `struct objc_method_description *protocol_copyMethodDescriptionList(...)`.
+pub fn s_protocol_copyMethodDescriptionList(env: &mut Environment, regs: &mut Regs) {
+    let protocol = regs.arg_int(0);
+    let required = regs.arg_int(1) != 0;
+    let instance = regs.arg_int(2) != 0;
+    let out_count = regs.arg_int(3);
+    let mut entries: Vec<(GuestUSize, GuestUSize)> = Vec::new();
+    protocol_collect_method_descriptions(env, protocol, required, instance, 0, &mut entries);
+    if entries.is_empty() {
+        if out_count != 0 {
+            unsafe { crate::guest_write_u32(out_count, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    let buf = guest_malloc(entries.len() as GuestUSize * 16).to_bits();
+    if buf == 0 {
+        if out_count != 0 {
+            unsafe { crate::guest_write_u32(out_count, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    for (index, (sel, types)) in entries.iter().enumerate() {
+        let slot = buf + index as GuestUSize * 16;
+        unsafe {
+            crate::guest_write_u64(slot, *sel);
+            crate::guest_write_u64(slot + 8, *types);
+        }
+    }
+    if out_count != 0 {
+        unsafe { crate::guest_write_u32(out_count, entries.len() as u32) };
+    }
+    regs.set_ret_int(buf);
+}
+
+/// `objc_property_t protocol_getProperty(Protocol *, const char *, BOOL, BOOL)`.
+pub fn s_protocol_getProperty(env: &mut Environment, regs: &mut Regs) {
+    let protocol = regs.arg_int(0);
+    let name_ptr = regs.arg_int(1);
+    let required = regs.arg_int(2) != 0;
+    let instance = regs.arg_int(3) != 0;
+    let wanted = crate::guest_string_checked(env, name_ptr).unwrap_or_default();
+    let protocol = strip_pac_preserve_scudo(protocol) & !7;
+    let mut found = 0;
+    if protocol >= 0x10000 && env.memory.is_mapped(protocol + 88, 1) {
+        let offset = match (required, instance) {
+            (true, true) => 56,
+            (true, false) => 88,
+            (false, true) => 56,
+            (false, false) => 88,
+        };
+        let list_ptr = unsafe { guest_read_u64(protocol + offset) };
+        for (name, entry) in protocol_property_entries(env, list_ptr) {
+            if name == wanted {
+                found = entry;
+                break;
+            }
+        }
+    }
+    regs.set_ret_int(found);
+}
+
+/// `objc_property_t *protocol_copyPropertyList(Protocol *proto,
+/// unsigned int *outCount)` / `protocol_copyPropertyList2`.
+pub fn s_protocol_copyPropertyList(env: &mut Environment, regs: &mut Regs) {
+    let protocol = regs.arg_int(0);
+    let out_count = regs.arg_int(1);
+    let mut entries: Vec<GuestUSize> = Vec::new();
+    let protocol = strip_pac_preserve_scudo(protocol) & !7;
+    if protocol >= 0x10000 && env.memory.is_mapped(protocol + 56, 1) {
+        let list_ptr = unsafe { guest_read_u64(protocol + 56) };
+        entries.extend(
+            protocol_property_entries(env, list_ptr)
+                .into_iter()
+                .map(|(_, entry)| entry),
+        );
+    }
+    if entries.is_empty() {
+        if out_count != 0 {
+            unsafe { crate::guest_write_u32(out_count, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    let buf = guest_malloc(entries.len() as GuestUSize * 8).to_bits();
+    if buf == 0 {
+        if out_count != 0 {
+            unsafe { crate::guest_write_u32(out_count, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        unsafe { crate::guest_write_u64(buf + index as GuestUSize * 8, *entry) };
+    }
+    if out_count != 0 {
+        unsafe { crate::guest_write_u32(out_count, entries.len() as u32) };
+    }
+    regs.set_ret_int(buf);
+}
+
+/// `Protocol *__unsafe_unretained *protocol_copyProtocolList(Protocol *,
+/// unsigned int *outCount)`.
+pub fn s_protocol_copyProtocolList(env: &mut Environment, regs: &mut Regs) {
+    let protocol = regs.arg_int(0);
+    let out_count = regs.arg_int(1);
+    let parents = guest_protocol_list_ptrs(env, (strip_pac_preserve_scudo(protocol) & !7) + 16);
+    if parents.is_empty() {
+        if out_count != 0 {
+            unsafe { crate::guest_write_u32(out_count, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    let buf = guest_malloc(parents.len() as GuestUSize * 8).to_bits();
+    if buf == 0 {
+        if out_count != 0 {
+            unsafe { crate::guest_write_u32(out_count, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    for (index, parent) in parents.iter().enumerate() {
+        unsafe { crate::guest_write_u64(buf + index as GuestUSize * 8, *parent) };
+    }
+    if out_count != 0 {
+        unsafe { crate::guest_write_u32(out_count, parents.len() as u32) };
+    }
+    regs.set_ret_int(buf);
+}
+
+/// `BOOL protocol_isEqual(Protocol *proto, Protocol *other)`.
+pub fn s_protocol_isEqual(env: &mut Environment, regs: &mut Regs) {
+    let a = regs.arg_int(0);
+    let b = regs.arg_int(1);
+    let equal = a == b
+        || (a != 0
+            && b != 0
+            && guest_protocol_name(env, a).is_some()
+            && guest_protocol_name(env, a) == guest_protocol_name(env, b));
+    regs.set_ret_int(equal as u64);
+}
+
+/// `Protocol *__unsafe_unretained *class_copyProtocolList(Class, unsigned int *)`.
+pub fn s_class_copyProtocolList(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let out_count = regs.arg_int(1);
+    let class_name = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .map(|(name, _)| name.clone());
+    let addrs: Vec<GuestUSize> = class_name
+        .and_then(|name| {
+            crate::state(env)
+                .objc
+                .classes
+                .get(&name)
+                .map(|c| c.protocol_addrs.clone())
+        })
+        .unwrap_or_default();
+    if addrs.is_empty() {
+        if out_count != 0 {
+            unsafe { crate::guest_write_u32(out_count, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    let buf = guest_malloc(addrs.len() as GuestUSize * 8).to_bits();
+    if buf == 0 {
+        if out_count != 0 {
+            unsafe { crate::guest_write_u32(out_count, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    for (index, addr) in addrs.iter().enumerate() {
+        unsafe { crate::guest_write_u64(buf + index as GuestUSize * 8, *addr) };
+    }
+    if out_count != 0 {
+        unsafe { crate::guest_write_u32(out_count, addrs.len() as u32) };
+    }
+    regs.set_ret_int(buf);
+}
+
+/// `BOOL class_addProtocol(Class cls, Protocol *protocol)`.
+pub fn s_class_addProtocol(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let protocol = regs.arg_int(1);
+    let Some((class_name, is_meta)) = crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
+    else {
+        regs.set_ret_int(0);
+        return;
+    };
+    if is_meta || protocol == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let protocol_name = guest_protocol_name(env, protocol);
+    let mut added = false;
+    if let Some(cls) = crate::state(env).objc.classes.get_mut(&class_name) {
+        if !cls.protocol_addrs.contains(&protocol) {
+            cls.protocol_addrs.push(protocol);
+            added = true;
+        }
+        if let Some(name) = protocol_name {
+            if !cls.protocols.contains(&name) {
+                cls.protocols.push(name);
+            }
+        }
+    }
+    regs.set_ret_int(added as u64);
 }
 
 pub fn s_class_respondsToSelector(_env: &mut Environment, regs: &mut Regs) {
@@ -3371,6 +3636,198 @@ fn protocol_inherits(env: &Environment, protocol: GuestUSize, wanted: &str, dept
         .any(|parent| protocol_inherits(env, parent, wanted, depth + 1))
 }
 
+/// Scan one protocol `method_list_t` for `wanted`; returns its type-encoding
+/// pointer. Handles the classic absolute layout and the relative /
+/// direct-selector form newer clang and Swift emit.
+fn protocol_method_list_types(
+    env: &Environment,
+    list_ptr: GuestUSize,
+    wanted: &str,
+) -> Option<GuestUSize> {
+    if list_ptr < 0x10000 || !env.memory.is_mapped(list_ptr, 8) {
+        return None;
+    }
+    let (entsize_and_flags, count) =
+        unsafe { (guest_read_u32(list_ptr), guest_read_u32(list_ptr + 4)) };
+    if count == 0 || count > 8192 {
+        return None;
+    }
+    let is_relative = (entsize_and_flags & 0x8000_0000) != 0;
+    let is_direct_sel = (entsize_and_flags & 0x4000_0000) != 0;
+    let entsize =
+        (entsize_and_flags & 0x0000_fffc).max(if is_relative { 12 } else { 24 }) as GuestUSize;
+    for index in 0..count as GuestUSize {
+        let entry = list_ptr + 8 + index * entsize;
+        if !env.memory.is_mapped(entry, entsize) {
+            break;
+        }
+        let (name_ptr, types_ptr) = if is_relative {
+            let name_off = unsafe { guest_read_u32(entry) } as i32;
+            let name_addr = entry.wrapping_add(name_off as i64 as u64);
+            let name_ptr = if is_direct_sel {
+                name_addr
+            } else if env.memory.is_mapped(name_addr, 8) {
+                unsafe { guest_read_u64(name_addr) }
+            } else {
+                0
+            };
+            let types_off = unsafe { guest_read_u32(entry + 4) } as i32;
+            let types_addr = (entry + 4).wrapping_add(types_off as i64 as u64);
+            (name_ptr, types_addr)
+        } else {
+            (unsafe { guest_read_u64(entry) }, unsafe {
+                guest_read_u64(entry + 8)
+            })
+        };
+        if let Some(name) = crate::guest_string_checked(env, name_ptr) {
+            if name == wanted {
+                return Some(types_ptr);
+            }
+        }
+    }
+    None
+}
+
+/// Recursive `protocol_getMethodDescription` lookup. Searches the method
+/// list selected by required/instance and then the protocol's inherited
+/// protocols.
+fn protocol_method_types(
+    env: &Environment,
+    protocol: GuestUSize,
+    wanted: &str,
+    required: bool,
+    instance: bool,
+    depth: usize,
+) -> Option<GuestUSize> {
+    let protocol = strip_pac_preserve_scudo(protocol) & !7;
+    if protocol < 0x10000 || !env.memory.is_mapped(protocol + 56, 1) {
+        return None;
+    }
+    let field_offset: GuestUSize = match (required, instance) {
+        (true, true) => 24,
+        (true, false) => 32,
+        (false, true) => 40,
+        (false, false) => 48,
+    };
+    let methods = unsafe { guest_read_u64(protocol + field_offset) };
+    if let Some(types) = protocol_method_list_types(env, methods, wanted) {
+        return Some(types);
+    }
+    if depth >= MAX_PROTOCOL_DEPTH {
+        return None;
+    }
+    for parent in guest_protocol_list_ptrs(env, protocol + 16) {
+        if let Some(types) =
+            protocol_method_types(env, parent, wanted, required, instance, depth + 1)
+        {
+            return Some(types);
+        }
+    }
+    None
+}
+
+/// Append every method description of one protocol method list as
+/// `(SEL, types)` pairs, with the selector interned in guest memory.
+fn protocol_method_descriptions_into(
+    env: &mut Environment,
+    list_ptr: GuestUSize,
+    out: &mut Vec<(GuestUSize, GuestUSize)>,
+) {
+    if list_ptr < 0x10000 || !env.memory.is_mapped(list_ptr, 8) {
+        return;
+    }
+    let (entsize_and_flags, count) =
+        unsafe { (guest_read_u32(list_ptr), guest_read_u32(list_ptr + 4)) };
+    if count == 0 || count > 8192 {
+        return;
+    }
+    let is_relative = (entsize_and_flags & 0x8000_0000) != 0;
+    let is_direct_sel = (entsize_and_flags & 0x4000_0000) != 0;
+    let entsize =
+        (entsize_and_flags & 0x0000_fffc).max(if is_relative { 12 } else { 24 }) as GuestUSize;
+    for index in 0..count as GuestUSize {
+        let entry = list_ptr + 8 + index * entsize;
+        if !env.memory.is_mapped(entry, entsize) {
+            break;
+        }
+        let (name_ptr, types_ptr) = if is_relative {
+            let name_off = unsafe { guest_read_u32(entry) } as i32;
+            let name_addr = entry.wrapping_add(name_off as i64 as u64);
+            let name_ptr = if is_direct_sel {
+                name_addr
+            } else if env.memory.is_mapped(name_addr, 8) {
+                unsafe { guest_read_u64(name_addr) }
+            } else {
+                0
+            };
+            let types_off = unsafe { guest_read_u32(entry + 4) } as i32;
+            let types_addr = (entry + 4).wrapping_add(types_off as i64 as u64);
+            (name_ptr, types_addr)
+        } else {
+            (unsafe { guest_read_u64(entry) }, unsafe {
+                guest_read_u64(entry + 8)
+            })
+        };
+        if let Some(name) = crate::guest_string_checked(env, name_ptr) {
+            let sel = crate::state(env).objc.intern_sel(&name);
+            out.push((sel, types_ptr));
+        }
+    }
+}
+
+fn protocol_collect_method_descriptions(
+    env: &mut Environment,
+    protocol: GuestUSize,
+    required: bool,
+    instance: bool,
+    depth: usize,
+    out: &mut Vec<(GuestUSize, GuestUSize)>,
+) {
+    let protocol = strip_pac_preserve_scudo(protocol) & !7;
+    if protocol < 0x10000 || !env.memory.is_mapped(protocol + 56, 1) {
+        return;
+    }
+    let field_offset: GuestUSize = match (required, instance) {
+        (true, true) => 24,
+        (true, false) => 32,
+        (false, true) => 40,
+        (false, false) => 48,
+    };
+    let methods = unsafe { guest_read_u64(protocol + field_offset) };
+    protocol_method_descriptions_into(env, methods, out);
+    if depth >= MAX_PROTOCOL_DEPTH {
+        return;
+    }
+    for parent in guest_protocol_list_ptrs(env, protocol + 16) {
+        protocol_collect_method_descriptions(env, parent, required, instance, depth + 1, out);
+    }
+}
+
+/// Property entries `(name, property_t *)` of a `property_list_t`.
+fn protocol_property_entries(env: &Environment, list_ptr: GuestUSize) -> Vec<(String, GuestUSize)> {
+    let mut out = Vec::new();
+    if list_ptr < 0x10000 || !env.memory.is_mapped(list_ptr, 8) {
+        return out;
+    }
+    let (entsize_and_flags, count) =
+        unsafe { (guest_read_u32(list_ptr), guest_read_u32(list_ptr + 4)) };
+    if count == 0 || count > 4096 {
+        return out;
+    }
+    let entsize = ((entsize_and_flags & 0x0000_fffc) as GuestUSize).max(16);
+    for index in 0..count as GuestUSize {
+        let entry = list_ptr + 8 + index * entsize;
+        if !env.memory.is_mapped(entry, 16) {
+            break;
+        }
+        let name_ptr = unsafe { guest_read_u64(entry) };
+        if let Some(name) = crate::guest_string_checked(env, name_ptr) {
+            out.push((name, entry));
+        }
+    }
+    out
+}
+
 /// `conformsToProtocol:` for a named class: walk the superclass chain
 /// and check every guest `class_ro_t` protocol list.
 ///
@@ -3742,7 +4199,15 @@ pub fn s_objc_copyStruct(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_objc_getProtocol(env: &mut Environment, regs: &mut Regs) {
     let name_ptr = regs.arg_int(0);
-    let name = unsafe { guest_string(name_ptr) }.unwrap_or_else(|| "NSObject".to_string());
+    let name = unsafe { guest_string(name_ptr) }.unwrap_or_default();
+    if let Some(protocol) = crate::state(env).objc.protocols.get(&name).copied() {
+        regs.set_ret_int(protocol);
+        return;
+    }
+    // Unknown protocol: keep the historical HLE stub (a class-like object
+    // with the same name) so frameworks that only compare pointers keep
+    // running. A real `protocol_t *` is returned whenever the image listed
+    // the protocol (see on_image_loaded).
     let cls = crate::state(env).objc.ensure_class(&name, Some("NSObject"));
     regs.set_ret_int(cls);
 }
@@ -3884,7 +4349,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("class_addMethod", s_class_addMethod),
         ("class_replaceMethod", s_class_replaceMethod),
         ("class_addIvar", s_class_respondsToSelector),
-        ("class_addProtocol", s_class_respondsToSelector),
+        ("class_addProtocol", s_class_addProtocol),
         ("class_addProperty", s_class_respondsToSelector),
         ("class_conformsToProtocol", s_class_conformsToProtocol),
         ("class_isMetaClass", s_objc_destroyWeak),
@@ -3909,7 +4374,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("class_copyMethodList", s_objc_copyListEmpty),
         ("class_copyPropertyList", s_objc_copyListEmpty),
         ("class_copyIvarList", s_objc_copyListEmpty),
-        ("class_copyProtocolList", s_objc_copyListEmpty),
+        ("class_copyProtocolList", s_class_copyProtocolList),
         ("objc_copyClassList", s_objc_copyListEmpty),
         ("objc_getClassList", s_objc_destroyWeak),
         (
@@ -3924,6 +4389,19 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("property_getAttributes", s_class_getName),
         ("protocol_getName", s_protocol_getName),
         ("protocol_conformsToProtocol", s_protocol_conformsToProtocol),
+        (
+            "protocol_getMethodDescription",
+            s_protocol_getMethodDescription,
+        ),
+        (
+            "protocol_copyMethodDescriptionList",
+            s_protocol_copyMethodDescriptionList,
+        ),
+        ("protocol_getProperty", s_protocol_getProperty),
+        ("protocol_copyPropertyList", s_protocol_copyPropertyList),
+        ("protocol_copyPropertyList2", s_protocol_copyPropertyList),
+        ("protocol_copyProtocolList", s_protocol_copyProtocolList),
+        ("protocol_isEqual", s_protocol_isEqual),
         ("ivar_getName", s_class_getName),
         ("ivar_getTypeEncoding", s_class_getName),
         ("object_getClass", s_object_getClass),

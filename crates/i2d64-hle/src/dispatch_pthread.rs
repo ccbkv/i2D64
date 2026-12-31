@@ -132,6 +132,14 @@ fn queued_block(env: &mut Environment, block: GuestUSize) -> QueuedBlock {
     }
 }
 
+/// Queue an ObjC block on the main queue without waiting (used by
+/// `CFRunLoopPerformBlock`, which schedules the block for the next run-loop
+/// pass).
+pub fn enqueue_block(env: &mut Environment, block: GuestUSize) {
+    let task = queued_block(env, block);
+    crate::state(env).dispatch.main_queue_tasks.push_back(task);
+}
+
 pub struct DispatchPthreadState {
     pub next_tls_key: u64,
     pub tls_values: HashMap<(u64, u64), u64>,

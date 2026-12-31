@@ -2590,6 +2590,15 @@ pub fn s_CFRunLoopRunInMode(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(1);
 }
 
+/// `void CFRunLoopPerformBlock(CFRunLoopRef, CFTypeRef mode, void (^block)(void))`
+/// schedules the block for the next run-loop pass; the frame loop drains the
+/// same main queue each frame.
+pub fn s_CFRunLoopPerformBlock(env: &mut Environment, regs: &mut Regs) {
+    let block = regs.arg_int(2);
+    crate::dispatch_pthread::enqueue_block(env, block);
+    regs.set_ret_int(0);
+}
+
 /// `CFRunLoopObserverCreateWithHandler(allocator, activities, repeats, order,
 /// block)` — HLE's run loop is not a real loop, so the observer is an inert
 /// object carrying the handler block (`CFRunLoopAddObserver` already accepts
@@ -4412,6 +4421,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFRunLoopGetMain", s_CFRunLoopGetMain),
         ("CFRunLoopGetCurrent", s_CFRunLoopGetMain),
         ("CFRunLoopRunInMode", s_CFRunLoopRunInMode),
+        ("CFRunLoopPerformBlock", s_CFRunLoopPerformBlock),
         ("CFRunLoopAddSource", s_CFRelease),
         ("CFRunLoopRemoveSource", s_CFRelease),
         ("CFRunLoopAddTimer", s_CFRelease),
@@ -6256,6 +6266,40 @@ fn hm_nsstring_size_with_font(env: &mut Environment, regs: &mut Regs, recv: Gues
         regs.set_ret_int(0);
     }
 
+    /// `-[NSString stringByReplacingPercentEscapesUsingEncoding:]` — the
+    /// encoding argument is ignored; the percent-escaped bytes are decoded as
+    /// UTF-8.
+    fn hm_nsstring_percent_escapes(
+        env: &mut Environment,
+        regs: &mut Regs,
+        recv: GuestUSize,
+        _sel: &str,
+    ) {
+        let text = crate::state(env)
+            .objc
+            .read_nsstring(recv)
+            .unwrap_or_default();
+        let bytes = text.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                if let (Some(high), Some(low)) = (high, low) {
+                    out.push((high * 16 + low) as u8);
+                    index += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[index]);
+            index += 1;
+        }
+        let decoded = String::from_utf8_lossy(&out).to_string();
+        let result = crate::state(env).objc.alloc_nsstring(&decoded);
+        regs.set_ret_int(result);
+    }
+
     // Missing-selector round: path/trim helpers, NSCharacterSet, subarrays,
     // NSPointerArray compaction/enumeration.
     for cls in ["NSString", "NSMutableString"] {
@@ -6268,6 +6312,11 @@ fn hm_nsstring_size_with_font(env: &mut Environment, regs: &mut Regs, recv: Gues
             cls,
             "stringByTrimmingCharactersInSet:",
             MethodImp::Host(hm_nsstring_trim_set),
+        );
+        objc.add_instance_method(
+            cls,
+            "stringByReplacingPercentEscapesUsingEncoding:",
+            MethodImp::Host(hm_nsstring_percent_escapes),
         );
     }
     for sel in [
