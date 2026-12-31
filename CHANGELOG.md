@@ -1,3 +1,40 @@
+## Round 85 — weak definitions in `dlsym`/binds (`__cxa_throw` forwarder recursion)
+
+After Round 84 the Kotlin/Native runtime gets past the protocol lookup (the
+ObjC sends now include `[AccessibilityRoot _kotlinObjCClassData]`,
+`[AccessibilityElement _kotlinObjCClassData]`,
+`[ComposeHostingViewController _kotlinObjCClassData]`, ...), the GC Timer
+thread is running, and then the guest throws a C++ exception. The crash is a
+SIGSEGV at `bili-universal+0x5179554 (__cxa_throw)` with SP at the bottom of
+the main thread's stack (0x400000000): the app's `__cxa_throw` is a weak
+static-libc++abi forwarder that resolves the real implementation with
+`dlsym(RTLD_DEFAULT, "__cxa_throw")` and calls it. HLE's `dlsym` returned the
+guest's own forwarding symbol, so it recursed until the stack overflowed.
+
+Fix: model dyld's weak-vs-strong precedence.
+
+- The loader now records exported definitions that are weak (`N_WEAK_DEF` in
+  the symtab, `EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION` in the export trie) in
+  `Environment::weak_symbols` ([env.rs:485](<E:/Project/i2D64/crates/i2d64-core/src/env.rs#L485>)).
+  A strong definition replaces a weak one; the first strong definition still
+  wins.
+- `LoaderResolver` and `dlsym` skip a weak guest definition and prefer a
+  strong HLE data variable / host implementation (the emulated system
+  library); the weak guest definition remains the fallback
+  ([loader.rs:234](<E:/Project/i2D64/crates/i2d64-core/src/loader.rs#L234>),
+  [dispatch_pthread.rs:2326](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L2326>)).
+  `__cxa_throw` now resolves to HLE's real EH-forwarding handler.
+- `Environment::is_weak_symbol` uses the same leading-underscore tolerance as
+  `lookup_symbol`.
+
+With this, the C++ exception thrown during Kotlin startup should unwind
+through HLE's EH forwarding instead of crashing; the next report will show
+whether the guest handles it (and what the Kotlin exception was) or whether a
+new missing symbol/selector appears.
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` (core + hle synced into the check
+  workspace).
+
 ## Round 84 — protocol introspection (Kotlin/Native runtime assert), CFRunLoopPerformBlock
 
 After Round 83 the Kotlin bootstrap actually runs: the last ObjC sends show

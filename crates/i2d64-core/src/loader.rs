@@ -33,7 +33,7 @@ use crate::memory::{MemError, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::patcher::{encode_patch_branch, scan_sites, PatchKind, TrampolinePool, PATCH_INDEX_TAG};
 #[allow(unused_imports)] // `log_dbg` used by debug-gated paths
 use i2d64_log::{log_dbg, log_info, log_warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,9 +226,16 @@ impl LoaderResolver<'_> {
         symbol: &str,
         _weak: bool,
     ) -> Result<GuestUSize, FixupError> {
-        // Guest-defined symbol in the target library (or flat fallback)?
-        if let Some(addr) = self.guest_lookup(lib_ordinal, symbol) {
-            return Ok(addr);
+        // Guest-defined symbol in the target library (or flat fallback). A
+        // weak definition (e.g. a statically linked libc++abi forwarding
+        // `__cxa_throw` through dlsym) only wins when no strong definition
+        // exists; HLE's host libraries emulate the system strong definitions.
+        let guest = self.guest_lookup(lib_ordinal, symbol);
+        let guest_is_weak = guest.is_some() && self.env.is_weak_symbol(symbol);
+        if let Some(addr) = guest {
+            if !guest_is_weak {
+                return Ok(addr);
+            }
         }
         // Explicitly registered HLE data symbol (variable address, not a code stub)?
         if let Some(addr) = lookup_symbol(&self.env.hle_variables, symbol).copied() {
@@ -239,6 +246,9 @@ impl LoaderResolver<'_> {
         // `NSSetUncaughtExceptionHandler`) resolve to executable host stubs.
         if let Some(stub) = self.env.host_stub_for_symbol(symbol) {
             return Ok(stub);
+        }
+        if let Some(addr) = guest {
+            return Ok(addr);
         }
         // Symbol-family resolver: the HLE layer can map whole families of
         // mangled names (every `std::string` operator+ overload, for
@@ -476,10 +486,19 @@ fn load_image(
 
     // --- defined symbols ------------------------------------------------
     let mut exports: HashMap<String, GuestUSize> = HashMap::new();
-    collect_exports(&macho, data, runtime_base, slide, &mut exports);
+    let mut weak_exports: HashSet<String> = HashSet::new();
+    collect_exports(
+        &macho,
+        data,
+        runtime_base,
+        slide,
+        &mut exports,
+        &mut weak_exports,
+    );
     for (name, addr) in &exports {
         env.defined_symbols.insert(name.clone(), *addr);
     }
+    env.weak_symbols.extend(weak_exports);
 
     let entry_point = macho.entry_point.map(|entry| {
         if macho.entry_is_unixthread {
@@ -798,6 +817,7 @@ fn collect_exports(
     runtime_base: GuestUSize,
     slide: i64,
     out: &mut HashMap<String, GuestUSize>,
+    weak_out: &mut HashSet<String>,
 ) {
     // Export trie (LC_DYLD_EXPORTS_TRIE or dyld_info export range).
     let trie_range = macho
@@ -814,7 +834,7 @@ fn collect_exports(
         });
     if let Some((off, size)) = trie_range {
         if let Some(trie) = data.get(off as usize..(off + size) as usize) {
-            collect_trie_exports(trie, runtime_base, out);
+            collect_trie_exports(trie, runtime_base, out, weak_out);
         }
     }
     // External defined symbols from the symtab.
@@ -825,6 +845,7 @@ fn collect_exports(
                 break;
             };
             let n_type = entry[4];
+            let n_desc = u16::from_le_bytes([entry[6], entry[7]]);
             // N_TYPE == N_SECT (0xe), N_EXT set, value present.
             if n_type & 0x0e != 0x0e || n_type & 0x01 == 0 {
                 continue;
@@ -843,7 +864,21 @@ fn collect_exports(
                 .unwrap_or(name_bytes.len());
             let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
             if !name.is_empty() {
-                out.entry(name).or_insert(value.wrapping_add(slide as u64));
+                let addr = value.wrapping_add(slide as u64);
+                // N_WEAK_DEF (0x0080): a weak definition never shadows a
+                // strong one, whichever order the symtab lists them in.
+                let is_weak = n_desc & 0x0080 != 0;
+                if is_weak {
+                    if !out.contains_key(&name) {
+                        out.insert(name.clone(), addr);
+                        weak_out.insert(name);
+                    }
+                } else {
+                    let replaced_weak = weak_out.remove(&name);
+                    if replaced_weak || !out.contains_key(&name) {
+                        out.insert(name, addr);
+                    }
+                }
             }
         }
     }
@@ -853,6 +888,7 @@ fn collect_trie_exports(
     trie: &[u8],
     runtime_base: GuestUSize,
     out: &mut HashMap<String, GuestUSize>,
+    weak_out: &mut HashSet<String>,
 ) {
     fn read_uleb(data: &[u8], pos: &mut usize) -> Option<u64> {
         crate::fixups::read_uleb128(data, pos).ok()
@@ -863,6 +899,7 @@ fn collect_trie_exports(
         prefix: &mut Vec<u8>,
         runtime_base: GuestUSize,
         out: &mut HashMap<String, GuestUSize>,
+        weak_out: &mut HashSet<String>,
         depth: usize,
     ) {
         if depth > 64 {
@@ -879,6 +916,7 @@ fn collect_trie_exports(
             };
             let mut offset = 0;
             const REEXPORT: u64 = 0x08;
+            const WEAK_DEFINITION: u64 = 0x04;
             const KIND_MASK: u64 = 0x03;
             const KIND_ABSOLUTE: u64 = 0x02;
             if let Some(flags) = read_uleb(terminal, &mut offset) {
@@ -889,8 +927,18 @@ fn collect_trie_exports(
                         } else {
                             runtime_base.wrapping_add(value)
                         };
-                        out.entry(String::from_utf8_lossy(prefix).into_owned())
-                            .or_insert(addr);
+                        let name = String::from_utf8_lossy(prefix).into_owned();
+                        if flags & WEAK_DEFINITION != 0 {
+                            if !out.contains_key(&name) {
+                                out.insert(name.clone(), addr);
+                                weak_out.insert(name);
+                            }
+                        } else {
+                            let replaced_weak = weak_out.remove(&name);
+                            if replaced_weak || !out.contains_key(&name) {
+                                out.insert(name, addr);
+                            }
+                        }
                     }
                 }
             }
@@ -917,12 +965,21 @@ fn collect_trie_exports(
                 prefix,
                 runtime_base,
                 out,
+                weak_out,
                 depth + 1,
             );
             prefix.truncate(saved);
         }
     }
-    walk(trie, 0, &mut Vec::new(), runtime_base, out, 0);
+    walk(
+        trie,
+        0,
+        &mut Vec::new(),
+        runtime_base,
+        out,
+        weak_out,
+        0,
+    );
 }
 
 fn setup_tls(

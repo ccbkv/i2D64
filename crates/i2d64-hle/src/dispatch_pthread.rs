@@ -2331,10 +2331,14 @@ pub fn s_dlsym(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(0);
         return;
     }
-    if let Some(&addr) = lookup_symbol(&env.defined_symbols, &sym) {
-        log_dbg!("dlsym({:?}) -> {:#x} (guest)", sym, addr);
-        regs.set_ret_int(addr);
-        return;
+    let guest = lookup_symbol(&env.defined_symbols, &sym).copied();
+    let guest_is_weak = guest.is_some() && env.is_weak_symbol(&sym);
+    if let Some(addr) = guest {
+        if !guest_is_weak {
+            log_dbg!("dlsym({:?}) -> {:#x} (guest)", sym, addr);
+            regs.set_ret_int(addr);
+            return;
+        }
     }
     if let Some(&addr) = lookup_symbol(&env.hle_variables, &sym) {
         log_dbg!("dlsym({:?}) -> {:#x} (hle var)", sym, addr);
@@ -2346,6 +2350,14 @@ pub fn s_dlsym(env: &mut Environment, regs: &mut Regs) {
         // seeing when diagnosing startup crashes (worker init paths).
         i2d64_log::log_info!("dlsym({:?}) -> auto-stub {:#x}", sym, stub);
         regs.set_ret_int(stub);
+        return;
+    }
+    // Weak guest definition (e.g. a static libc++abi's forwarding
+    // `__cxa_throw`): only used when no strong definition exists, matching
+    // dyld, which skips weak definitions in `dlsym(RTLD_DEFAULT, ...)`.
+    if let Some(addr) = guest {
+        log_dbg!("dlsym({:?}) -> {:#x} (weak guest)", sym, addr);
+        regs.set_ret_int(addr);
         return;
     }
     i2d64_log::log_info!("dlsym({:?}) -> unresolved 0", sym);

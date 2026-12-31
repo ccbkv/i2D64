@@ -478,6 +478,11 @@ pub struct Environment {
     /// Defined guest symbols (name -> runtime address), from export
     /// tries and symbol tables.
     pub defined_symbols: HashMap<String, u64>,
+    /// Guest symbols whose exported definition is weak (`N_WEAK_DEF`).
+    /// dyld prefers a strong definition (usually the system library, i.e.
+    /// one of HLE's host implementations) over these, including for
+    /// `dlsym(RTLD_DEFAULT, ...)`.
+    pub weak_symbols: HashSet<String>,
     /// HLE-provided data symbols (name -> guest address of the
     /// variable): `environ`, `__stdinp`, `OBJC_CLASS_$_NSString`, ...
     /// Checked by the loader before the host-stub registry, since a
@@ -565,6 +570,7 @@ impl Environment {
             loaded_paths: HashSet::new(),
             images_by_install_name: HashMap::new(),
             defined_symbols: HashMap::new(),
+            weak_symbols: HashSet::new(),
             hle_variables: HashMap::new(),
             patch_sites: Vec::new(),
             trampolines: None,
@@ -1657,6 +1663,20 @@ impl Environment {
     /// dyld's flat-namespace first-definition rule.
     pub fn register_hle_variable(&mut self, name: &str, addr: GuestUSize) {
         self.hle_variables.entry(name.to_string()).or_insert(addr);
+    }
+
+    /// Whether the exported guest definition of `name` is weak. Uses the same
+    /// leading-underscore tolerance as `lookup_symbol`.
+    pub fn is_weak_symbol(&self, name: &str) -> bool {
+        if self.weak_symbols.contains(name) {
+            return true;
+        }
+        if let Some(stripped) = name.strip_prefix('_') {
+            if self.weak_symbols.contains(stripped) {
+                return true;
+            }
+        }
+        self.weak_symbols.contains(&format!("_{name}"))
     }
 
     /// Allocate (or reuse) a trampoline stub for `symbol`. Returns
