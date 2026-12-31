@@ -2768,10 +2768,34 @@ pub fn s_cxa_rethrow(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+/// `_Unwind_Resume(exception)` - return to the C++ unwinder after a cleanup
+/// landing pad. The guest imports libSystem's `_Unwind_Resume`; HLE used to
+/// answer 0, which made cleanup pads (Kotlin/Native's per-frame exception
+/// handlers, C++ destructors) fall through into unrelated code. Tail-forward
+/// to the host unwinder that owns the in-flight exception so phase 2 can
+/// continue to the next frame.
+pub fn s_unwind_resume(env: &mut Environment, regs: &mut Regs) {
+    let exception = regs.arg_int(0);
+    if let Some(eh) = crate::eh::host_eh() {
+        if let Some(resume) = eh.resume {
+            i2d64_log::log_info!(
+                "_Unwind_Resume({:#x}) from {}",
+                exception,
+                env.symbolicate(regs.guest_lr).unwrap_or_default()
+            );
+            env.tail_forward = Some((resume as usize as u64, [exception, 0, 0]));
+            return;
+        }
+    }
+    regs.set_ret_int(0);
+}
+
 /// The C++ unwinder's personality routine. Forward verbatim: the guest's
 /// LSDA/typeinfo comparisons must run for landing pads to match.
 pub fn s_gxx_personality_v0(_env: &mut Environment, regs: &mut Regs) {
     if let Some(eh) = crate::eh::host_eh() {
+        let context = regs.arg_int(4) as *mut u8;
+        let frame_ip = eh.get_ip.map(|get| unsafe { get(context) }).unwrap_or(0);
         let ret = unsafe {
             (eh.personality)(
                 regs.arg_int(0) as i32,
@@ -2781,6 +2805,20 @@ pub fn s_gxx_personality_v0(_env: &mut Environment, regs: &mut Regs) {
                 regs.arg_int(4) as *mut u8,
             )
         };
+        if ret == 6 {
+            i2d64_log::log_info!(
+                "[eh] handler found at frame {:#x} (phase 1, actions {:#x})",
+                frame_ip,
+                regs.arg_int(1)
+            );
+        } else if ret == 7 {
+            let landing = eh.get_ip.map(|get| unsafe { get(context) }).unwrap_or(0);
+            i2d64_log::log_info!(
+                "[eh] install landing pad {:#x} (frame {:#x})",
+                landing,
+                frame_ip
+            );
+        }
         regs.set_ret_int(ret as u32 as u64);
         return;
     }
@@ -7105,7 +7143,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt3__16__sortIRNS_6__lessIjjEEPjEEvT0_S5_T_", s_libcpp_sort_u32),
         ("_ZnwmSt11align_val_t", s_cpp_new_aligned),
         ("_ZnamSt11align_val_t", s_cpp_new_aligned),
-        ("_Unwind_Resume", s_pthread_ok),
+        ("_Unwind_Resume", s_unwind_resume),
         ("__gxx_personality_v0", s_gxx_personality_v0),
         // Darwin libc++ std::__1::basic_string<char>
         (

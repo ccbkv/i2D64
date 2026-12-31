@@ -94,6 +94,13 @@ pub struct HostEh {
     /// identically-behaving `__register_frame`): exactly ONE FDE per
     /// call - never a whole section.
     pub register_frame: Option<unsafe extern "C" fn(*const u8)>,
+    /// `_Unwind_Resume` - continues phase-2 unwinding from a cleanup landing
+    /// pad. The guest imports this from libSystem (HLE), so it must forward
+    /// to the same unwinder instance that started the throw.
+    pub resume: Option<unsafe extern "C" fn(*mut u8)>,
+    /// `_Unwind_GetIP` - used to log the frame/landing pad chosen by the
+    /// forwarded personality.
+    pub get_ip: Option<unsafe extern "C" fn(*mut u8) -> u64>,
 }
 
 // `dlopen`/`dlsym` (same extern as the memory manager's).
@@ -208,6 +215,22 @@ unsafe fn resolve() -> Option<HostEh> {
                 } else {
                     lookup_in(RTLD_DEFAULT, "__register_frame") as usize
                 };
+                if p != 0 {
+                    Some(std::mem::transmute(p))
+                } else {
+                    None
+                }
+            },
+            resume: {
+                let p = sym("_Unwind_Resume");
+                if p != 0 {
+                    Some(std::mem::transmute(p))
+                } else {
+                    None
+                }
+            },
+            get_ip: {
+                let p = sym("_Unwind_GetIP");
                 if p != 0 {
                     Some(std::mem::transmute(p))
                 } else {

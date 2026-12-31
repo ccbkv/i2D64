@@ -1,3 +1,42 @@
+## Round 86 — `_Unwind_Resume` forwarding, personality landing-pad logging
+
+Round 85 worked: the guest's throw now reaches HLE's host unwinder instead
+of recursing in the libc++abi `__cxa_throw` forwarder. The log shows
+`guest threw a C++ exception N12_GLOBAL__N_122ExceptionObjHolderImplE ...,
+thrown from bili-universal+0xbfc591c` — Kotlin/Native's runtime throws a
+Kotlin exception (`ExceptionObjHolderImpl`) during module bootstrap (the
+disassembly of the throw wrapper at `+0xbfc58dc` calls
+`__cxa_allocate_exception(0x10)` then `__cxa_throw`). The next crash is
+`SIGILL` at `0x6c7f32e904`, a heap address outside all images, with
+`PC == LR` and the main thread's SP — the unwinder delivered control to a
+garbage landing pad, or a cleanup landing pad fell through after returning
+from `_Unwind_Resume`.
+
+Concrete bug found: `_Unwind_Resume` was registered as `s_pthread_ok`, i.e.
+a no-op returning 0. Kotlin/Native's per-frame exception handlers and C++
+cleanup landing pads call `_Unwind_Resume` (noreturn) to continue phase-2
+unwinding; with a no-op they fall through into unrelated code, which fits a
+jump to a heap address. Fixed:
+
+- `HostEh` now resolves `_Unwind_Resume` (and `_Unwind_GetIP`) from the same
+  library it takes `__cxa_throw` from ([eh.rs:97](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L97>));
+- `_Unwind_Resume` tail-forwards to the host unwinder (same tail-forward
+  trampoline as `__cxa_throw`, so the unwinder sees the landing-pad frame
+  directly), logging the exception pointer and caller
+  ([dispatch_pthread.rs:2777](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L2777>));
+- the forwarded personality now logs `[eh] handler found at frame <ip>`
+  (phase 1) and `[eh] install landing pad <ip> (frame <ip>)` (phase 2), so
+  the next report shows every unwound frame and the chosen landing address
+  ([dispatch_pthread.rs:2795](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L2795>)).
+
+Still open: NSURLSession, `GTMSessionFetcherUserDefaultsFactory` (the
+`NSClassFromString` placeholder behaviour), `BFCOnlineConfigPreferences
+configDict`, and `backtrace`/`backtrace_symbols` are still no-ops (empty
+Kotlin exception stack traces, not fatal).
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` (copying `eh.rs` into the check
+  workspace; the sync script does not list it).
+
 ## Round 85 — weak definitions in `dlsym`/binds (`__cxa_throw` forwarder recursion)
 
 After Round 84 the Kotlin/Native runtime gets past the protocol lookup (the
