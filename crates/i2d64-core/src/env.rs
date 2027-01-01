@@ -33,6 +33,32 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
+/// The host `/proc/self/maps` line covering `address`, if the platform has
+/// procfs (Android/Linux). Used only in crash reports for PCs outside every
+/// guest image: it distinguishes a jump into host data from host library code
+/// (e.g. libc++_shared's unwinder).
+fn host_mapping_for(address: u64) -> Option<String> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let (start, end) = fields[0].split_once('-')?;
+        let start = u64::from_str_radix(start, 16).ok()?;
+        let end = u64::from_str_radix(end, 16).ok()?;
+        if address >= start && address < end {
+            let path = if fields.len() > 5 {
+                fields[5..].join(" ")
+            } else {
+                String::new()
+            };
+            return Some(format!("{} {} {}", fields[0], fields[1], path));
+        }
+    }
+    None
+}
+
 /// Panic payload used when an unimplemented-symbol stop must unwind
 /// instead of exiting the process (tests and the desktop runner).
 #[derive(Debug)]
@@ -1465,6 +1491,12 @@ impl Environment {
                 log_error!("PC region: {}", region.describe());
             } else {
                 log_error!("PC region: UNMAPPED");
+                // The PC may be a host-library address (libc++_shared, HLE's
+                // own .so) rather than guest heap: name the host mapping so
+                // the report distinguishes "jumped to data" from "host code".
+                if let Some(mapping) = host_mapping_for(regs.pc) {
+                    log_error!("Host mapping at PC: {mapping}");
+                }
             }
         }
         log_error!(

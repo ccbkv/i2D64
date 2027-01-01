@@ -1,3 +1,40 @@
+## Round 87 — personality/terminate diagnostics, host mapping for fault PCs
+
+The Round 86 build crashes at the same place (SIGILL at `0x6c7c2d2904`,
+`PC == LR`, main-thread SP, outside every guest image). Two facts from the
+logs:
+
+- no `_Unwind_Resume` line appeared, so the cleanup-pad path was never
+  reached; the `_Unwind_Resume` no-op was not what triggered this crash;
+- no `[eh] handler found` / `[eh] install landing pad` line appeared either,
+  i.e. the forwarded personality never reported HANDLER_FOUND or
+  INSTALL_CONTEXT during the whole throw.
+
+Either the personality is not being called at all, or it runs without ever
+matching a handler and the process dies after the unwinder gives up. To tell
+these apart (and to know whether the crash PC is host library code or guest
+data), this round adds:
+
+- every forwarded personality invocation is logged as
+  `[eh] personality #n version=… actions=… frame=… -> ret` (first 64 calls)
+  ([dispatch_pthread.rs:2832](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L2832>));
+- the crash report prints the host `/proc/self/maps` line covering a PC that
+  is outside all guest images (`Host mapping at PC: <range> <perms> <path>`)
+  ([env.rs:40](<E:/Project/i2D64/crates/i2d64-core/src/env.rs#L40>)), so the
+  next report says whether `0x6c…` is libc++_shared/HLE host code or guest
+  heap data;
+- `std::set_terminate` (`_ZSt13set_terminatePFvvE`, previously an auto-stub)
+  is forwarded to the host C++ runtime ([dispatch_pthread.rs:2817](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L2817>)).
+  HLE keeps a logging terminate wrapper installed that logs
+  `HOST std::terminate reached: a forwarded guest C++ exception was not
+  caught by any handler` and then calls the guest's handler, so a
+  no-handler-found outcome is distinguishable from a bad jump
+  ([dispatch_pthread.rs:2803](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L2803>)).
+
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline` (env.rs/eh.rs copied into the check
+  workspace).
+
 ## Round 86 — `_Unwind_Resume` forwarding, personality landing-pad logging
 
 Round 85 worked: the guest's throw now reaches HLE's host unwinder instead

@@ -101,6 +101,9 @@ pub struct HostEh {
     /// `_Unwind_GetIP` - used to log the frame/landing pad chosen by the
     /// forwarded personality.
     pub get_ip: Option<unsafe extern "C" fn(*mut u8) -> u64>,
+    /// `std::set_terminate` - lets the guest's terminate handler take effect
+    /// for exceptions forwarded through the host `__cxa_throw`.
+    pub set_terminate: Option<unsafe extern "C" fn(usize) -> usize>,
 }
 
 // `dlopen`/`dlsym` (same extern as the memory manager's).
@@ -231,6 +234,14 @@ unsafe fn resolve() -> Option<HostEh> {
             },
             get_ip: {
                 let p = sym("_Unwind_GetIP");
+                if p != 0 {
+                    Some(std::mem::transmute(p))
+                } else {
+                    None
+                }
+            },
+            set_terminate: {
+                let p = sym("_ZSt13set_terminatePFvvE");
                 if p != 0 {
                     Some(std::mem::transmute(p))
                 } else {

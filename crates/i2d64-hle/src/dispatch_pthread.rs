@@ -2690,6 +2690,11 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         );
     }
     if let Some(eh) = crate::eh::host_eh() {
+        // Keep the logging terminate wrapper installed in the host runtime so
+        // an uncaught forwarded exception is reported before the process dies.
+        if let Some(set) = eh.set_terminate {
+            unsafe { set(i2d64_host_terminate as extern "C" fn() as usize) };
+        }
         // Tail-forward: the host __cxa_throw must run with the guest frames
         // directly under it so the exception unwinder can walk from the
         // throw site to the guest's catch. Calling it from inside this
@@ -2790,12 +2795,45 @@ pub fn s_unwind_resume(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+static GUEST_TERMINATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Host terminate handler installed for forwarded guest exceptions. Logs the
+/// fact that the unwinder found no handler, then runs the guest's terminate
+/// handler (if it installed one) so its message/behaviour is preserved.
+extern "C" fn i2d64_host_terminate() {
+    i2d64_log::log_error!(
+        "HOST std::terminate reached: a forwarded guest C++ exception was not caught by any handler"
+    );
+    let guest = GUEST_TERMINATE.load(Ordering::Relaxed);
+    if guest != 0 && guest != i2d64_host_terminate as extern "C" fn() as usize {
+        let handler: extern "C" fn() = unsafe { std::mem::transmute(guest) };
+        handler();
+    }
+    std::process::abort();
+}
+
+/// `std::set_terminate(void (*)())` - remember the guest handler and keep our
+/// logging wrapper installed in the host C++ runtime.
+pub fn s_set_terminate(_env: &mut Environment, regs: &mut Regs) {
+    let handler = regs.arg_int(0);
+    let previous = GUEST_TERMINATE.swap(handler as usize, Ordering::Relaxed);
+    if let Some(eh) = crate::eh::host_eh() {
+        if let Some(set) = eh.set_terminate {
+            unsafe { set(i2d64_host_terminate as extern "C" fn() as usize) };
+        }
+    }
+    regs.set_ret_int(previous as u64);
+}
+
+static PERSONALITY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The C++ unwinder's personality routine. Forward verbatim: the guest's
 /// LSDA/typeinfo comparisons must run for landing pads to match.
 pub fn s_gxx_personality_v0(_env: &mut Environment, regs: &mut Regs) {
     if let Some(eh) = crate::eh::host_eh() {
         let context = regs.arg_int(4) as *mut u8;
         let frame_ip = eh.get_ip.map(|get| unsafe { get(context) }).unwrap_or(0);
+        let call_index = PERSONALITY_CALLS.fetch_add(1, Ordering::Relaxed);
         let ret = unsafe {
             (eh.personality)(
                 regs.arg_int(0) as i32,
@@ -2805,6 +2843,16 @@ pub fn s_gxx_personality_v0(_env: &mut Environment, regs: &mut Regs) {
                 regs.arg_int(4) as *mut u8,
             )
         };
+        if call_index < 64 {
+            i2d64_log::log_info!(
+                "[eh] personality #{} version={} actions={:#x} frame={:#x} -> {}",
+                call_index,
+                regs.arg_int(0),
+                regs.arg_int(1),
+                frame_ip,
+                ret
+            );
+        }
         if ret == 6 {
             i2d64_log::log_info!(
                 "[eh] handler found at frame {:#x} (phase 1, actions {:#x})",
@@ -7134,6 +7182,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt3__114__shared_countD2Ev", s_pthread_ok),
         ("_ZSt17current_exceptionv", s_current_exception),
         ("__cxa_throw", s_cxa_throw),
+        ("_ZSt13set_terminatePFvvE", s_set_terminate),
         ("__cxa_begin_catch", s_cxa_begin_catch),
         ("__cxa_end_catch", s_cxa_end_catch),
         ("__cxa_get_exception_ptr", s_cxa_get_exception_ptr),
