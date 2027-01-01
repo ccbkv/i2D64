@@ -1,3 +1,40 @@
+## Round 89 — `__unwind_info` byte order (compact unwind now parsed)
+
+Round 88's diagnostics settled the binding question: all 45 CIEs with an
+imported personality resolve through the GOT slot `0x15b092608` to the same
+non-zero host-stub value (`0x1203ac580`) - no zero slots. With the corrected
+DW_EH_PE constants the throw is now *contained* with
+`from pc 0x14bfc591c which no registered unwind entry covers` - HLE's own
+FDE table has no entry for the throwing function.
+
+Root cause: `__TEXT,__unwind_info` (Apple's compact unwind) is stored
+**little-endian** in this Xcode 15-built binary, and `parse_unwind_entries`
+read it big-endian. The version word 1 was read as 0x01000000, the parser
+bailed, and every image reported `0 synthesizable compact entries` - so
+only the 15,533 DWARF-mode `__eh_frame` FDEs were registered. Parsing
+bili-universal's section (LE) finds 815,572 entries: 15,528 DWARF-mode
+(matching the eh_frame FDE set), 644,723 FRAME, 153,936 FRAMELESS, 1,385
+empty. The throwing function `0x10bfc58e8..0x10bfc5984` is a compact-only
+FRAME entry (`0x04000001`) - it has no `__eh_frame` FDE at all, so the
+unwinder could not step past the first guest frame. That is why the
+forwarded personality was never invoked and no catch was found.
+
+Fix: `parse_unwind_entries` now detects the byte order from the version
+word (little-endian for modern binaries, big-endian for older ones) and
+reads every header/page field with the chosen order
+([eh.rs:924](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L924>)). The
+compact entries are turned into synthetic FDEs by the existing
+`register_compact_unwind` path ([eh.rs:1089](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L1089>)),
+including the throwing frame's CFI, so unwinding should now reach the
+Kotlin/Native catch frames whose DWARF-mode FDEs carry the `zPLR`
+personality.
+
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline`;
+  a Python replay of the same LE parser over the extracted binary confirms
+  the entry count and that `0x10bfc591c` falls in the compact entry
+  `0x10bfc58e8..0x10bfc5984`.
+
 ## Round 88 — DW_EH_PE constants, personality-slot + Find_FDE diagnostics
 
 The Round 87 run no longer crashes; it ends in the 60 s watchdog. The log

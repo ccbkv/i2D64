@@ -789,6 +789,16 @@ fn be_u16(data: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_be_bytes([b[0], b[1]]))
 }
 
+fn le_u32(data: &[u8], off: usize) -> Option<u32> {
+    let b = data.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn le_u16(data: &[u8], off: usize) -> Option<u16> {
+    let b = data.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
 fn uleb(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let byte = (v & 0x7f) as u8;
@@ -913,36 +923,53 @@ fn encoding_to_cfi(enc: u32) -> Option<Vec<u8>> {
 /// testable; the runtime wrapper copies the guest section first.
 fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
     let mut starts: Vec<(u64, u32)> = Vec::new();
-    match be_u32(data, 0) {
-        // UNWIND_SECTION_VERSION is 1; some linkers emit 0 for the same
-        // layout. Anything else is not parsed.
-        Some(0) | Some(1) => {}
+    // The compact-unwind header is stored in the target's byte order. Modern
+    // arm64 binaries (Xcode 15 ld64) are little-endian; older ones are
+    // big-endian. Detect from the version word rather than assuming.
+    let little = match (le_u32(data, 0), be_u32(data, 0)) {
+        (Some(0 | 1), Some(0 | 1)) => true,
+        (Some(0 | 1), _) => true,
+        (_, Some(0 | 1)) => false,
         _ => return Vec::new(),
-    }
-    let (Some(common_off), Some(common_cnt)) = (be_u32(data, 4), be_u32(data, 8)) else {
+    };
+    let r32 = |off: usize| {
+        if little {
+            le_u32(data, off)
+        } else {
+            be_u32(data, off)
+        }
+    };
+    let r16 = |off: usize| {
+        if little {
+            le_u16(data, off)
+        } else {
+            be_u16(data, off)
+        }
+    };
+    let (Some(common_off), Some(common_cnt)) = (r32(4), r32(8)) else {
         return Vec::new();
     };
-    let (Some(index_off), Some(index_cnt)) = (be_u32(data, 20), be_u32(data, 24)) else {
+    let (Some(index_off), Some(index_cnt)) = (r32(20), r32(24)) else {
         return Vec::new();
     };
     if index_cnt == 0 || index_cnt > 1_000_000 {
         return Vec::new();
     }
     let common: Vec<u32> = (0..common_cnt.min(16_384))
-        .filter_map(|i| be_u32(data, common_off as usize + 4 * i as usize))
+        .filter_map(|i| r32(common_off as usize + 4 * i as usize))
         .collect();
     for e in 0..index_cnt {
         let base = index_off as usize + 12 * e as usize;
         let (Some(func_off), Some(pages_off), Some(_lsda)) =
-            (be_u32(data, base), be_u32(data, base + 4), be_u32(data, base + 8))
+            (r32(base), r32(base + 4), r32(base + 8))
         else {
             continue;
         };
         let page = pages_off as usize;
-        let Some(kind) = be_u32(data, page) else {
+        let Some(kind) = r32(page) else {
             continue;
         };
-        let (Some(entry_off), Some(entry_cnt)) = (be_u16(data, page + 4), be_u16(data, page + 6))
+        let (Some(entry_off), Some(entry_cnt)) = (r16(page + 4), r16(page + 6))
         else {
             continue;
         };
@@ -951,7 +978,7 @@ fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
             2 => {
                 for i in 0..entry_cnt as usize {
                     let eo = page + entry_off as usize + 8 * i;
-                    let (Some(fo), Some(enc)) = (be_u32(data, eo), be_u32(data, eo + 4)) else {
+                    let (Some(fo), Some(enc)) = (r32(eo), r32(eo + 4)) else {
                         break;
                     };
                     starts.push((text_base.wrapping_add(fo as u64), enc));
@@ -961,13 +988,13 @@ fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
             // functionOffset = page base + delta.
             3 => {
                 let (Some(enc_off), Some(enc_cnt)) =
-                    (be_u16(data, page + 8), be_u16(data, page + 10))
+                    (r16(page + 8), r16(page + 10))
                 else {
                     continue;
                 };
                 for i in 0..entry_cnt as usize {
                     let eo = page + entry_off as usize + 4 * i;
-                    let Some(ent) = be_u32(data, eo) else {
+                    let Some(ent) = r32(eo) else {
                         break;
                     };
                     let idx = (ent >> 24) & 0xFF;
@@ -977,7 +1004,7 @@ fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
                     } else {
                         let local = idx - common_cnt;
                         if local < enc_cnt as u32 {
-                            be_u32(data, page + enc_off as usize + 4 * local as usize)
+                            r32(page + enc_off as usize + 4 * local as usize)
                         } else {
                             None
                         }
