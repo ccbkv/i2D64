@@ -7327,6 +7327,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZnamSt11align_val_t", s_cpp_new_aligned),
         ("_Unwind_Resume", s_unwind_resume),
         ("__gxx_personality_v0", s_gxx_personality_v0),
+        // Apple's ObjC(C++) personality; libobjc exposes it as the same
+        // C++-ABI personality that Kotlin/Native's compact-unwind entries
+        // reference via personality index 1.
+        ("__objc_personality_v0", s_gxx_personality_v0),
         // Darwin libc++ std::__1::basic_string<char>
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9__grow_byEmmmmmm",

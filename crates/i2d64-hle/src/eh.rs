@@ -929,11 +929,21 @@ fn encoding_to_cfi(enc: u32) -> Option<Vec<u8>> {
     }
 }
 
-/// Parse a `__TEXT,__unwind_info` section into `(func_start, func_end,
-/// encoding)` triples. Pure - works on a byte slice so it is unit
-/// testable; the runtime wrapper copies the guest section first.
-fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
-    let mut starts: Vec<(u64, u32)> = Vec::new();
+/// One parsed compact-unwind entry. For entries with `UNWIND_HAS_LSDA` the
+/// personality slot and LSDA offsets are both relative to the image base.
+#[derive(Clone, Copy)]
+struct CompactEntry {
+    start: u64,
+    end: u64,
+    enc: u32,
+    personality_slot: Option<u32>,
+    lsda: Option<u32>,
+}
+
+/// Parse a `__TEXT,__unwind_info` section. Pure - works on a byte slice so it
+/// is unit testable; the runtime wrapper copies the guest section first.
+fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<CompactEntry> {
+    let mut raw: Vec<(u32, u32)> = Vec::new();
     // The compact-unwind header is stored in the target's byte order. Modern
     // arm64 binaries (Xcode 15 ld64) are little-endian; older ones are
     // big-endian. Detect from the version word rather than assuming.
@@ -957,7 +967,9 @@ fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
             be_u16(data, off)
         }
     };
-    let (Some(common_off), Some(common_cnt)) = (r32(4), r32(8)) else {
+    let (Some(common_off), Some(common_cnt), Some(pers_off), Some(pers_cnt)) =
+        (r32(4), r32(8), r32(12), r32(16))
+    else {
         return Vec::new();
     };
     let (Some(index_off), Some(index_cnt)) = (r32(20), r32(24)) else {
@@ -969,19 +981,52 @@ fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
     let common: Vec<u32> = (0..common_cnt.min(16_384))
         .filter_map(|i| r32(common_off as usize + 4 * i as usize))
         .collect();
+    let personalities: Vec<u32> = (0..pers_cnt.min(16_384))
+        .filter_map(|i| r32(pers_off as usize + 4 * i as usize))
+        .collect();
+    // First-level index entries.
+    let mut index: Vec<(u32, u32, u32)> = Vec::with_capacity(index_cnt as usize);
     for e in 0..index_cnt {
         let base = index_off as usize + 12 * e as usize;
-        let (Some(func_off), Some(pages_off), Some(_lsda)) =
+        let (Some(func_off), Some(pages_off), Some(lsda_off)) =
             (r32(base), r32(base + 4), r32(base + 8))
         else {
-            continue;
+            break;
         };
+        index.push((func_off, pages_off, lsda_off));
+    }
+    // Per-function LSDA offsets (`unwind_info_section_header_lsda_index_entry`),
+    // stored as consecutive arrays, one per first-level index entry.
+    let pages_start = index
+        .iter()
+        .map(|&(_, pages, _)| pages as usize)
+        .min()
+        .unwrap_or(data.len());
+    let mut lsdas: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for e in 0..index.len() {
+        let start = index[e].2 as usize;
+        let end = index
+            .get(e + 1)
+            .map(|&(_, _, next)| next as usize)
+            .unwrap_or(pages_start);
+        if start >= end || end > data.len() {
+            continue;
+        }
+        let mut off = start;
+        while off + 8 <= end {
+            let (Some(fo), Some(lsda)) = (r32(off), r32(off + 4)) else {
+                break;
+            };
+            lsdas.insert(fo, lsda);
+            off += 8;
+        }
+    }
+    for &(func_off, pages_off, _) in &index {
         let page = pages_off as usize;
         let Some(kind) = r32(page) else {
             continue;
         };
-        let (Some(entry_off), Some(entry_cnt)) = (r16(page + 4), r16(page + 6))
-        else {
+        let (Some(entry_off), Some(entry_cnt)) = (r16(page + 4), r16(page + 6)) else {
             continue;
         };
         match kind {
@@ -992,15 +1037,13 @@ fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
                     let (Some(fo), Some(enc)) = (r32(eo), r32(eo + 4)) else {
                         break;
                     };
-                    starts.push((text_base.wrapping_add(fo as u64), enc));
+                    raw.push((fo, enc));
                 }
             }
             // UNWIND_SECOND_LEVEL_COMPRESSED: 32-bit (idx << 24 | delta),
             // functionOffset = page base + delta.
             3 => {
-                let (Some(enc_off), Some(enc_cnt)) =
-                    (r16(page + 8), r16(page + 10))
-                else {
+                let (Some(enc_off), Some(enc_cnt)) = (r16(page + 8), r16(page + 10)) else {
                     continue;
                 };
                 for i in 0..entry_cnt as usize {
@@ -1023,71 +1066,123 @@ fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
                     let Some(enc) = enc else {
                         continue;
                     };
-                    starts.push((
-                        text_base
-                            .wrapping_add(func_off as u64)
-                            .wrapping_add(delta as u64),
-                        enc,
-                    ));
+                    raw.push((func_off.wrapping_add(delta), enc));
                 }
             }
             _ => {}
         }
     }
-    if starts.is_empty() {
+    if raw.is_empty() {
         return Vec::new();
     }
-    starts.sort_unstable();
-    starts.dedup_by_key(|&mut (start, _)| start);
-    let mut ranges = Vec::with_capacity(starts.len());
-    for i in 0..starts.len() {
-        let (start, enc) = starts[i];
-        let end = starts
+    raw.sort_unstable_by_key(|&(fo, _)| fo);
+    raw.dedup_by_key(|&mut (fo, _)| fo);
+    let mut out = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let (fo, enc) = raw[i];
+        let start = text_base.wrapping_add(fo as u64);
+        let end = raw
             .get(i + 1)
-            .map(|&(next, _)| next)
+            .map(|&(next, _)| text_base.wrapping_add(next as u64))
             .unwrap_or_else(|| start.wrapping_add(0x1000));
-        if end > start {
-            ranges.push((start, end, enc));
+        if end <= start {
+            continue;
         }
+        let has_lsda = enc & 0x4000_0000 != 0;
+        let personality_index = ((enc >> 28) & 3) as usize;
+        let personality_slot = if has_lsda {
+            personalities.get(personality_index).copied()
+        } else {
+            None
+        };
+        let lsda = if has_lsda {
+            lsdas.get(&fo).copied()
+        } else {
+            None
+        };
+        out.push(CompactEntry {
+            start,
+            end,
+            enc,
+            personality_slot,
+            lsda,
+        });
     }
-    ranges
+    out
 }
 
-/// Build one synthetic CIE (minimal DWARF32: augmentation "", return
-/// address register x30) plus one FDE per decodable entry. Returns the
-/// blob and the offsets of the FDEs inside it. The CIE pointer fields
-/// are relative (FDE id field address - CIE address), so the blob is
-/// position independent and only the FDE pc ranges carry runtime
-/// addresses.
-fn build_fde_blob(entries: &[(u64, u64, u32)]) -> (Vec<u8>, Vec<usize>) {
+/// Build synthetic CIEs (one per distinct personality: minimal augmentation
+/// "" or "zPLR" carrying the personality and a per-FDE LSDA pointer) plus one
+/// FDE per decodable entry. Returns the blob and the offsets of the FDEs
+/// inside it. The CIE pointer fields are relative (FDE id field address -
+/// CIE address), so the blob is position independent and only the FDE pc
+/// ranges and LSDA pointers carry runtime addresses.
+fn build_fde_blob(entries: &[(u64, u64, u32, u64, u64)]) -> (Vec<u8>, Vec<usize>) {
     let mut blob: Vec<u8> = Vec::new();
-    // CIE: len32, id=0, version=1, augmentation "", code_align=1,
-    // data_align=-8, return_address_register=30 (v1: one byte).
-    blob.extend_from_slice(&9u32.to_le_bytes());
-    blob.extend_from_slice(&0u32.to_le_bytes());
-    blob.extend_from_slice(&[1, 0, 1, 0x78, 30]);
     let mut fdes = Vec::new();
-    for &(start, end, enc) in entries {
+    // Distinct personalities in first-use order: (personality, CIE offset).
+    let mut cie_offs: Vec<(u64, usize)> = Vec::new();
+    for &(_, _, _, personality, _) in entries {
+        if cie_offs.iter().any(|&(p, _)| p == personality) {
+            continue;
+        }
+        let off = blob.len();
+        if personality == 0 {
+            // CIE: len32, id=0, version=1, augmentation "", code_align=1,
+            // data_align=-8, return_address_register=30 (v1: one byte).
+            blob.extend_from_slice(&9u32.to_le_bytes());
+            blob.extend_from_slice(&0u32.to_le_bytes());
+            blob.extend_from_slice(&[1, 0, 1, 0x78, 30]);
+        } else {
+            // CIE with augmentation "zPLR": absptr personality, absptr
+            // LSDA (stored per FDE), absptr pc encoding.
+            blob.extend_from_slice(&25u32.to_le_bytes());
+            blob.extend_from_slice(&0u32.to_le_bytes());
+            blob.push(1);
+            blob.extend_from_slice(b"zPLR\0");
+            blob.extend_from_slice(&[1, 0x78, 30]);
+            blob.push(11); // augmentation data length
+            blob.push(0x00); // P: absptr
+            blob.extend_from_slice(&personality.to_le_bytes());
+            blob.push(0x00); // L: absptr
+            blob.push(0x00); // R: absptr
+        }
+        cie_offs.push((personality, off));
+    }
+    for &(start, end, enc, personality, lsda) in entries {
         let Some(cfi) = encoding_to_cfi(enc) else {
             continue;
         };
-        // Pad the instructions to 4 bytes inside the entry.
+        let cie_off = cie_offs
+            .iter()
+            .find(|&&(p, _)| p == personality)
+            .map(|&(_, off)| off)
+            .unwrap_or(0);
+        // FDE body after the length word: CIE pointer (4) + pc_begin (8) +
+        // pc_range (8) + augmentation data (LSDA pointer, if any).
+        let mut body: Vec<u8> = Vec::with_capacity(29);
+        body.extend_from_slice(&[0u8; 4]); // CIE pointer, filled below
+        body.extend_from_slice(&start.to_le_bytes());
+        body.extend_from_slice(&end.wrapping_sub(start).to_le_bytes());
+        if personality != 0 {
+            body.push(9); // augmentation data length (one 8-byte LSDA ptr)
+            body.extend_from_slice(&lsda.to_le_bytes());
+        }
         let mut instr = cfi;
-        while (20 + instr.len()) % 4 != 0 {
+        // Pad the whole entry to a 4-byte multiple.
+        while (4 + body.len() + instr.len()) % 4 != 0 {
             instr.push(0x00); // DW_CFA_nop
         }
         let fde_off = blob.len();
-        // length covers everything after the length word: id(4) +
-        // initial_location(8) + address_range(8) + instructions.
-        let total = 20 + instr.len();
+        // length covers everything after the length word.
+        let total = body.len() + instr.len();
         blob.extend_from_slice(&(total as u32).to_le_bytes());
         // CIE pointer: backward offset from the id WORD (fde+4) to the
         // CIE - the convention the eh_frame walker and LLVM's decodeFDE
         // both use (`cie = id_field_addr - cie_id`).
-        let cie_ptr = (fde_off + 4) as u64;
-        blob.extend_from_slice(&(cie_ptr as u32).to_le_bytes());
-        blob.extend_from_slice(&start.to_le_bytes());
-        blob.extend_from_slice(&(end.wrapping_sub(start)).to_le_bytes());
+        let cie_ptr = ((fde_off + 4) as u64 - cie_off as u64) as u32;
+        body[0..4].copy_from_slice(&cie_ptr.to_le_bytes());
+        blob.extend_from_slice(&body);
         blob.extend_from_slice(&instr);
         fdes.push(fde_off);
     }
@@ -1130,8 +1225,10 @@ pub fn register_compact_unwind(addr: u64, size: u64, text_base: u64) {
     let mut decodable = 0usize;
     let mut dwarf = 0usize;
     let mut empty = 0usize;
-    let mut targets: Vec<(u64, u64, u32)> = Vec::with_capacity(entries.len());
-    for (start, end, enc) in entries {
+    let mut with_lsda = 0usize;
+    let mut targets: Vec<(u64, u64, u32, u64, u64)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let enc = entry.enc;
         if enc & 0x00FF_FFFF == 0 && enc & 0x0F00_0000 == 0 {
             empty += 1;
             continue;
@@ -1143,7 +1240,30 @@ pub fn register_compact_unwind(addr: u64, size: u64, text_base: u64) {
             continue;
         }
         if encoding_to_cfi(enc).is_some() {
-            targets.push((start, end, enc));
+            // Resolve the personality through its pointer slot (the image's
+            // rebases and binds have already run at this point) and the LSDA
+            // through its image-relative offset. Entries flagged
+            // UNWIND_HAS_LSDA carry both only in `__unwind_info`, not in
+            // `__eh_frame`, so a synthesized FDE without them would hide the
+            // function's C++ catch handlers from the unwinder.
+            let personality = match (entry.personality_slot, entry.lsda) {
+                (Some(slot), Some(_)) => {
+                    // SAFETY: the slot is a pointer slot inside the mapped
+                    // image (validated by the section's own bounds).
+                    unsafe {
+                        std::ptr::read_unaligned(text_base.wrapping_add(slot as u64) as *const u64)
+                    }
+                }
+                _ => 0,
+            };
+            if personality != 0 && entry.lsda.is_some() {
+                with_lsda += 1;
+            }
+            let lsda = entry
+                .lsda
+                .map(|off| text_base.wrapping_add(off as u64))
+                .unwrap_or(0);
+            targets.push((entry.start, entry.end, enc, personality, lsda));
             decodable += 1;
         }
     }
@@ -1174,17 +1294,28 @@ pub fn register_compact_unwind(addr: u64, size: u64, text_base: u64) {
         unsafe { add_fde(base.wrapping_add(*off as u64) as *const u8) };
     }
     let mut ranges = PC_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    for &(start, end, _) in &targets {
+    for &(start, end, _, _, _) in &targets {
         ranges.push((start, end));
     }
     drop(ranges);
     FDES_REGISTERED.fetch_add(decodable as u64, Ordering::Relaxed);
     RANGES_PARSED.fetch_add(decodable as u64, Ordering::Relaxed);
     let line = format!(
-        "unwind_info {addr:#x} ({size} B): {decodable}/{entries_len} compact entries synthesized into FDEs ({dwarf} dwarf-mode skipped, {empty} empty)"
+        "unwind_info {addr:#x} ({size} B): {decodable}/{entries_len} compact entries synthesized into FDEs ({dwarf} dwarf-mode skipped, {empty} empty, {with_lsda} with LSDA/personality)"
     );
     i2d64_log::note_eh_registration(line.clone());
     i2d64_log::log_info!("{line}");
+    if with_lsda > 0 {
+        let mut pers: Vec<u64> = targets.iter().filter(|t| t.3 != 0).map(|t| t.3).collect();
+        pers.sort_unstable();
+        pers.dedup();
+        let list: Vec<String> = pers.iter().map(|p| format!("{p:#x}")).collect();
+        i2d64_log::log_info!(
+            "compact personalities for {addr:#x}: {} distinct [{}]",
+            pers.len(),
+            list.join(", ")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1203,7 +1334,7 @@ mod tests {
         let mut blob = [0u8; 64];
         // CIE: len32=21, id=0, version=1, aug="zPLR\0", code=1,
         // data=-8 (sleb 0x78), ret=0x1e, augLen=7,
-// P: enc 0x1b + 4 bytes, L: 0x1b, R: 0x1b.
+        // P: enc 0x1b + 4 bytes, L: 0x1b, R: 0x1b.
         blob[0..4].copy_from_slice(&21u32.to_le_bytes());
         blob[4..8].copy_from_slice(&0u32.to_le_bytes());
         blob[8] = 1; // version
@@ -1335,7 +1466,10 @@ mod tests {
         push32(&mut s, (0 << 24) | 0x000); // text+0x2000, common[0]
         push32(&mut s, (1 << 24) | 0x400); // text+0x2400, page-enc[0]
         push32(&mut s, 0x0400_0000); // page-local: frame, no pairs
-        let entries = parse_unwind_entries(&s, 0x1000_0000);
+        let entries: Vec<(u64, u64, u32)> = parse_unwind_entries(&s, 0x1000_0000)
+            .into_iter()
+            .map(|e| (e.start, e.end, e.enc))
+            .collect();
         assert_eq!(
             entries,
             vec![
@@ -1350,8 +1484,8 @@ mod tests {
     #[test]
     fn synthetic_blob_survives_the_eh_frame_walk() {
         let entries = [
-            (0x1000_1000u64, 0x1000_1800u64, 0x0400_0000u32 | 1),
-            (0x1000_1800, 0x1000_2000, 0x0200_1000),
+            (0x1000_1000u64, 0x1000_1800u64, 0x0400_0000u32 | 1, 0, 0),
+            (0x1000_1800, 0x1000_2000, 0x0200_1000, 0, 0),
         ];
         let (blob, fdes) = build_fde_blob(&entries);
         assert_eq!(fdes.len(), 2);

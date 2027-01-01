@@ -1,3 +1,91 @@
+## Round 91 — compact unwind: synthesize personality + LSDA from `__unwind_info`
+
+The Round 90 probe showed the frame chain the host unwinder walks:
+`probe → 0x14bfc591c → 0x14bfc58e8 → 0x145229aa0 → 0x1453478e8 →
+0x14b94c19c → 0x14bef3d7c` then stops, and still no `[eh] personality #`
+call. Mapping those addresses to the compact unwind entries found the real
+bug: `__unwind_info` encodings carry **architecture-independent flags** -
+`UNWIND_HAS_LSDA` (0x40000000) and `UNWIND_PERSONALITY_MASK` (0x30000000):
+
+- `0x145229aa0` / `0x1453478e8`: `0x04000003` / `0x04000007` (frame CFI,
+  no LSDA - these frames really have no handler);
+- `0x14b94c19c`: `0x5400001f` = frame + **HAS_LSDA + personality index 1**;
+- `0x14bef3d7c`: `0x54000001` = frame + **HAS_LSDA + personality index 1**,
+  LSDA at image+0x1a6301c4 (inside `__gcc_except_table`, verified).
+
+The section's personality array is `[0x1b092608, 0x1b093008, 0x1b0908d0]`:
+index 0 is the same `__gxx_personality_v0` GOT slot the eh_frame CIEs use,
+index 1 is the `__objc_personality_v0` GOT slot, index 2 is a guest
+pointer. HLE's synthetic FDEs for compact entries had **no personality and
+no LSDA** (they only reproduced the CFI), so the two K/N runtime frames with
+the catch handlers were unwound *past* - the host unwinder never called any
+personality, found no handler and terminated. The frame chain stopping at
+`0x14bef3d7c` is the same defect: its FDE had no LSDA/personality and the
+step gave up at the frame that should have caught.
+
+Fixes:
+
+- `parse_unwind_entries` now reads the header's personality array and the
+  per-function LSDA index arrays, and returns `CompactEntry` records with
+  `personality_slot` and `lsda` (both image-relative) for `UNWIND_HAS_LSDA`
+  entries ([eh.rs:935](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L935>),
+  [eh.rs:945](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L945>));
+- `build_fde_blob` emits one synthetic CIE per distinct personality: the
+  existing minimal CIE for plain frames, and a `zPLR` CIE (absptr
+  personality resolved through its pointer slot after fixups, absptr pc
+  encoding) for entries whose encoding carries a personality; those FDEs
+  carry the LSDA pointer as augmentation data
+  ([eh.rs:1120](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L1120>));
+- HLE now implements `__objc_personality_v0` as the same host-personality
+  forwarder as `__gxx_personality_v0`, so compact personality index 1 binds
+  to a callable host stub instead of an auto-stub
+  ([dispatch_pthread.rs:7333](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L7333>)).
+  The "N with LSDA/personality" count and the resolved personality list are
+  logged next to the compact-unwind summary
+  ([eh.rs:1304](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L1304>)).
+
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline`; a Python replay of the LSDA/personality
+  arrays confirms the two K/N frames' LSDA targets lie in
+  `__TEXT,__gcc_except_table` and personality index 0/1 resolve to the
+  `__gxx_personality_v0` / `__objc_personality_v0` slots.
+
+## Round 90 — compact-unwind FDEs now visible; unwind probe + Kotlin exception decode
+
+Round 89's little-endian fix worked: bili-universal's compact unwind parses
+(647,477 synthetic FDEs from FRAME/FRAMELESS entries + 15,533 eh_frame),
+the throw is forwarded again, and
+`_Unwind_Find_FDE(0x14bfc591c) -> 0xb400006c363c5bb1` shows the host
+unwinder now finds the FDE for the throwing frame. The CFI for the
+Kotlin/Native prologue style was checked against the binary (FRAME with
+x19..x24 pairs, matching the frame layout of the synthetic FDE rules).
+
+Still `HOST std::terminate reached` with **no** `[eh] personality #…` line,
+so the unwinder never invoked any personality while walking: either the
+stack genuinely has no C++ catch (the Kotlin exception escapes the
+`KntrGripper_booterKt.createGripperComponentHolder` ObjC-export boundary) or
+the walk breaks at a frame without usable CFI before reaching one. The
+guest's terminate handler then stalls (60 s watchdog).
+
+New diagnostics (no behavioural change to the forwarding path):
+
+- `log_kotlin_exception`: at `__cxa_throw` for an `ExceptionObjHolderImpl`,
+  read +8 (tagged Kotlin reference), log the throwable's ObjC-exported
+  class name and try to decode candidate Kotlin `String` fields (length at
+  +8, UTF-16 at +12/+16) ([dispatch_pthread.rs:2685](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L2685>));
+  this should reveal the Kotlin exception type/message behind the throw;
+- a **throw probe**: if the host libunwind has `_Unwind_Backtrace` and an
+  FDE for the probe, the throw tail-forwards to `i2d64_cxa_throw_probe`,
+  which dumps every frame the host unwinder sees (`[eh] frame ip=…`) and
+  then calls the real host `__cxa_throw`; if the probe has no FDE (or the
+  APIs are missing) it falls back to the direct tail-forward exactly as
+  before ([dispatch_pthread.rs:2738](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L2738>)).
+  The probe's own FDE lookup is logged (`throw probe FDE at …`).
+
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline`; both affected eh.rs unit tests updated
+  earlier pass the decoder formats.
+
 ## Round 89 — `__unwind_info` byte order (compact unwind now parsed)
 
 Round 88's diagnostics settled the binding question: all 45 CIEs with an
