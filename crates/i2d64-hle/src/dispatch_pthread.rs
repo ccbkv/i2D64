@@ -20,7 +20,7 @@ use i2d64_core::memory::{
 };
 use i2d64_log::log_dbg;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2645,6 +2645,109 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     flag.store(ONCE_COMPLETE, Ordering::Release);
 }
 
+/// Best-effort decode of an inline K/N `String` object: length at +8, UTF-16
+/// data at +12 (or +16 if the runtime aligns it).
+fn log_kotlin_string(env: &mut Environment, label: &str, object: GuestUSize) {
+    if object < 0x10000 || !env.memory.is_mapped(object, 16) {
+        return;
+    }
+    let len = unsafe { guest_read_u32(object + 8) } as usize;
+    if len == 0 || len > 512 {
+        return;
+    }
+    for data_off in [12u64, 16] {
+        if !env.memory.is_mapped(object, data_off + len as u64 * 2) {
+            continue;
+        }
+        let mut text = String::new();
+        let mut ok = true;
+        for i in 0..len {
+            // SAFETY: the range was checked mapped above.
+            let ch = unsafe {
+                std::ptr::read_unaligned((object + data_off + (i as u64) * 2) as *const u16)
+            };
+            if ch < 0x20 || (0x7f..0xa0).contains(&ch) {
+                ok = false;
+                break;
+            }
+            text.push(char::from_u32(ch as u32).unwrap_or('?'));
+        }
+        if ok && text.len() >= 2 {
+            i2d64_log::log_error!("Kotlin string {label} @offset {data_off}: {text:?}");
+        }
+    }
+}
+
+/// Decode the Kotlin/Native exception carried by an `ExceptionObjHolderImpl`
+/// thrown through the host C++ unwinder: +8 is a tagged reference to the
+/// Kotlin Throwable; log its (ObjC-exported) class name and any plausible
+/// Kotlin String fields so the actual Kotlin exception message is visible.
+fn log_kotlin_exception(env: &mut Environment, object: GuestUSize) {
+    if object < 0x10000 || !env.memory.is_mapped(object + 16, 16) {
+        return;
+    }
+    let field = unsafe { crate::guest_read_u64(object + 8) };
+    let throwable = field & !3u64;
+    if throwable < 0x10000 || !env.memory.is_mapped(throwable, 32) {
+        i2d64_log::log_error!(
+            "Kotlin exception holder: +8={field:#x} (throwable {throwable:#x} unmapped)"
+        );
+        return;
+    }
+    let isa = unsafe { crate::guest_read_u64(throwable) };
+    let class_name = {
+        let objc = &crate::state(env).objc;
+        objc.ptr_to_class
+            .get(&(isa & !7))
+            .or_else(|| objc.ptr_to_class.get(&isa))
+            .map(|(name, _)| name.clone())
+            .unwrap_or_default()
+    };
+    i2d64_log::log_error!(
+        "Kotlin exception holder: +8={field:#x} throwable={throwable:#x} isa={isa:#x} class={class_name:?}"
+    );
+    for field_off in [8u64, 16, 24] {
+        if !env.memory.is_mapped(throwable + field_off, 8) {
+            continue;
+        }
+        let candidate = unsafe { crate::guest_read_u64(throwable + field_off) };
+        if candidate >= 0x10000 {
+            log_kotlin_string(env, &format!("field+{field_off}"), candidate);
+        }
+    }
+}
+
+static TRACE_GET_IP: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn i2d64_unwind_trace(context: *mut u8, _arg: *mut u8) -> i32 {
+    let get_ip = TRACE_GET_IP.load(Ordering::Relaxed);
+    let ip = if get_ip != 0 {
+        let f: extern "C" fn(*mut u8) -> u64 = unsafe { std::mem::transmute(get_ip) };
+        f(context)
+    } else {
+        0
+    };
+    i2d64_log::log_info!("[eh] frame ip={ip:#x}");
+    0
+}
+
+/// Tail-forward target that dumps the host unwinder's view of the guest
+/// frame chain, then calls the real host `__cxa_throw`. Entered by a branch
+/// from the guest's `__cxa_throw` call site (x30 = guest return address).
+#[inline(never)]
+extern "C" fn i2d64_cxa_throw_probe(exception: usize, typeinfo: usize, dtor: usize) {
+    if let Some(eh) = crate::eh::host_eh() {
+        if let (Some(bt), Some(get_ip)) = (eh.backtrace, eh.get_ip) {
+            TRACE_GET_IP.store(get_ip as usize, Ordering::Relaxed);
+            let callback = i2d64_unwind_trace as extern "C" fn(*mut u8, *mut u8) -> i32;
+            unsafe { bt(callback as usize, std::ptr::null_mut()) };
+        }
+        let real_throw: unsafe extern "C" fn(*mut u8, *mut u8, usize) = eh.throw;
+        unsafe { real_throw(exception as *mut u8, typeinfo as *mut u8, dtor) };
+    }
+    std::process::abort();
+}
+
 /// `__cxa_throw(exception, tinfo, dtor)` - forward to the host libc++abi so
 /// the exception unwinds into the GUEST's own `catch` blocks (guest frames
 /// are native frames; `eh.rs` registers their `__eh_frame` with the host
@@ -2663,6 +2766,9 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         object,
         env.symbolicate(regs.guest_lr).unwrap_or_default()
     );
+    if what.contains("ExceptionObjHolder") {
+        log_kotlin_exception(env, object);
+    }
     if !crate::eh::can_forward_throws() {
         // No guest unwind info is registered: forwarding would let the
         // host unwinder run out of frames and std::terminate() aborts the
@@ -2711,10 +2817,27 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         // dispatch frame would strand it below Rust frames with no unwind
         // info and every throw would terminate (the ABSW2 crash). The
         // trampoline performs the branch after the env lock is released.
-        env.tail_forward = Some((
-            eh.throw as usize as u64,
-            [object, typeinfo, dtor as usize as u64],
-        ));
+        // Prefer a probe frame: it dumps the frame chain the host unwinder
+        // sees (through our guest FDEs) before calling the real throw. The
+        // probe is only used when the host unwinder has an FDE for it.
+        let mut target = eh.throw as usize as u64;
+        if eh.backtrace.is_some() && eh.get_ip.is_some() {
+            if let Some(find_fde) = eh.find_fde {
+                let probe =
+                    i2d64_cxa_throw_probe as extern "C" fn(usize, usize, usize) as usize as u64;
+                let mut bases = [0u64; 4];
+                let fde = unsafe { find_fde(probe, bases.as_mut_ptr() as *mut u8) };
+                i2d64_log::log_info!(
+                    "throw probe FDE at {:#x}: {:#x}",
+                    probe,
+                    fde as usize
+                );
+                if fde as usize != 0 {
+                    target = probe;
+                }
+            }
+        }
+        env.tail_forward = Some((target, [object, typeinfo, dtor as usize as u64]));
         return;
     }
     env.stop_with_report(&format!("guest threw a C++ exception: {what}"), regs);

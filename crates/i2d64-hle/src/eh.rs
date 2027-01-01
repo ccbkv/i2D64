@@ -107,6 +107,9 @@ pub struct HostEh {
     /// `_Unwind_Find_FDE` - diagnostic: can the host unwinder see an FDE for
     /// a guest pc at throw time?
     pub find_fde: Option<unsafe extern "C" fn(u64, *mut u8) -> *mut u8>,
+    /// `_Unwind_Backtrace` - diagnostic: dump the frame chain the host
+    /// unwinder sees at throw time.
+    pub backtrace: Option<unsafe extern "C" fn(usize, *mut u8) -> i32>,
 }
 
 // `dlopen`/`dlsym` (same extern as the memory manager's).
@@ -253,6 +256,14 @@ unsafe fn resolve() -> Option<HostEh> {
             },
             find_fde: {
                 let p = sym("_Unwind_Find_FDE");
+                if p != 0 {
+                    Some(std::mem::transmute(p))
+                } else {
+                    None
+                }
+            },
+            backtrace: {
+                let p = sym("_Unwind_Backtrace");
                 if p != 0 {
                     Some(std::mem::transmute(p))
                 } else {
