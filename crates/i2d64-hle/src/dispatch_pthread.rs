@@ -2695,6 +2695,16 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         if let Some(set) = eh.set_terminate {
             unsafe { set(i2d64_host_terminate as extern "C" fn() as usize) };
         }
+        if let Some(find_fde) = eh.find_fde {
+            let mut bases = [0u64; 4];
+            let fde = unsafe { find_fde(regs.guest_lr, bases.as_mut_ptr() as *mut u8) };
+            i2d64_log::log_info!(
+                "_Unwind_Find_FDE({:#x}) -> {:#x} (tbase={:#x})",
+                regs.guest_lr,
+                fde as usize,
+                bases[0]
+            );
+        }
         // Tail-forward: the host __cxa_throw must run with the guest frames
         // directly under it so the exception unwinder can walk from the
         // throw site to the guest's catch. Calling it from inside this

@@ -104,6 +104,9 @@ pub struct HostEh {
     /// `std::set_terminate` - lets the guest's terminate handler take effect
     /// for exceptions forwarded through the host `__cxa_throw`.
     pub set_terminate: Option<unsafe extern "C" fn(usize) -> usize>,
+    /// `_Unwind_Find_FDE` - diagnostic: can the host unwinder see an FDE for
+    /// a guest pc at throw time?
+    pub find_fde: Option<unsafe extern "C" fn(u64, *mut u8) -> *mut u8>,
 }
 
 // `dlopen`/`dlsym` (same extern as the memory manager's).
@@ -248,6 +251,14 @@ unsafe fn resolve() -> Option<HostEh> {
                     None
                 }
             },
+            find_fde: {
+                let p = sym("_Unwind_Find_FDE");
+                if p != 0 {
+                    Some(std::mem::transmute(p))
+                } else {
+                    None
+                }
+            },
         };
         Some(eh)
     }
@@ -263,10 +274,14 @@ const PE_ULEB128: u8 = 0x01;
 const PE_UDATA2: u8 = 0x02;
 const PE_UDATA4: u8 = 0x03;
 const PE_UDATA8: u8 = 0x04;
-const PE_SLEB128: u8 = 0x05;
-const PE_SDATA2: u8 = 0x06;
-const PE_SDATA4: u8 = 0x07;
-const PE_SDATA8: u8 = 0x08;
+// DWARF/GNU encodings (dwarf2.h): the signed formats are 0x09..0x0c. The
+// earlier values (0x05..0x08) mis-decoded every `sdata4` field - in
+// particular the indirect `sdata4` personality pointer used by Apple's
+// linkers - which left those FDEs' pc ranges unparsed.
+const PE_SLEB128: u8 = 0x09;
+const PE_SDATA2: u8 = 0x0a;
+const PE_SDATA4: u8 = 0x0b;
+const PE_SDATA8: u8 = 0x0c;
 const PE_PCREL: u8 = 0x10;
 const PE_INDIRECT: u8 = 0x80;
 
@@ -290,6 +305,29 @@ fn read_uleb(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
     }
 }
 
+/// Decode a signed DWARF SLEB128. Returns (value as u64, next_addr).
+fn read_sleb(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let mut result: i64 = 0;
+    let mut shift = 0u32;
+    let mut p = addr;
+    loop {
+        if !sec_ok(p, 1, lo, hi) || shift >= 64 {
+            return None;
+        }
+        // SAFETY: one byte inside the section.
+        let byte = unsafe { std::ptr::read_unaligned(p as *const u8) };
+        result |= ((byte & 0x7f) as i64) << shift;
+        p += 1;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            if shift < 64 && (byte & 0x40) != 0 {
+                result |= -1i64 << shift;
+            }
+            return Some((result as u64, p));
+        }
+    }
+}
+
 /// Bounds-check `addr..addr+len` against the section before any read.
 fn sec_ok(addr: u64, len: u64, lo: u64, hi: u64) -> bool {
     addr >= lo && len <= hi.saturating_sub(addr)
@@ -310,7 +348,8 @@ fn read_encoded_p(addr: u64, enc: u8, lo: u64, hi: u64) -> Option<(u64, u64)> {
             let raw = unsafe { std::ptr::read_unaligned(addr as *const u64) };
             (raw, addr + 8)
         }
-        PE_ULEB128 | PE_SLEB128 => read_uleb(addr, lo, hi)?,
+        PE_ULEB128 => read_uleb(addr, lo, hi)?,
+        PE_SLEB128 => read_sleb(addr, lo, hi)?,
         PE_UDATA2 | PE_SDATA2 => {
             if !sec_ok(addr, 2, lo, hi) {
                 return None;
@@ -353,9 +392,20 @@ fn read_encoded_p(addr: u64, enc: u8, lo: u64, hi: u64) -> Option<(u64, u64)> {
     Some((val, next))
 }
 
-/// Decode the CIE at `cie_addr` and return its FDE pointer encoding
-/// (the augmentation 'R' byte; default DW_EH_PE_absptr).
-fn parse_cie_fde_encoding(cie_addr: u64, lo: u64, hi: u64) -> Option<u8> {
+/// Information decoded from one CIE.
+#[derive(Clone, Copy)]
+struct CieInfo {
+    fde_encoding: u8,
+    lsda_encoding: u8,
+    personality_encoding: u8,
+    personality_slot: u64,
+    personality: u64,
+}
+
+/// Decode the CIE at `cie_addr`: FDE pointer encoding, LSDA encoding and the
+/// personality (with its indirect slot value, which the loader has already
+/// bound by the time images are reported loaded).
+fn parse_cie_info(cie_addr: u64, lo: u64, hi: u64) -> Option<CieInfo> {
     if !sec_ok(cie_addr, 16, lo, hi) {
         return None;
     }
@@ -408,10 +458,20 @@ fn parse_cie_fde_encoding(cie_addr: u64, lo: u64, hi: u64) -> Option<u8> {
     let (_, p1) = read_uleb(p, lo, hi)?;
     let (_, p2) = read_uleb(p1, lo, hi)?;
     p = p2;
-    if version >= 3 {
-        p += 2; // addressSize + segmentDescriptorSize
+    if version == 1 {
+        p += 1; // returnAddressRegister: byte in version 1
+    } else {
+        // version 3 stores the return address register as ULEB128.
+        let (_, p1) = read_uleb(p, lo, hi)?;
+        p = p1;
     }
-    p += 1; // returnAddressRegister (fixed-size byte, see parseCIE)
+    let mut info = CieInfo {
+        fde_encoding: PE_ABSPTR,
+        lsda_encoding: 0xff,
+        personality_encoding: 0,
+        personality_slot: 0,
+        personality: 0,
+    };
     if aug.first() == Some(&b'z') {
         let (aug_data_len, p1) = read_uleb(p, lo, hi)?;
         p = p1;
@@ -428,16 +488,33 @@ fn parse_cie_fde_encoding(cie_addr: u64, lo: u64, hi: u64) -> Option<u8> {
                     // SAFETY: one byte inside the section.
                     let enc = unsafe { std::ptr::read_unaligned(p as *const u8) };
                     p += 1;
-                    let (_, p1) = read_encoded_p(p, enc, lo, hi)?;
+                    let (slot, p1) = read_encoded_p(p, enc, lo, hi)?;
+                    info.personality_encoding = enc;
+                    info.personality_slot = slot;
+                    info.personality = if enc & PE_INDIRECT != 0 && slot >= 0x10000 {
+                        // SAFETY: the slot is a mapped pointer slot whose bind
+                        // fixups already ran.
+                        unsafe { std::ptr::read_unaligned(slot as *const u64) }
+                    } else {
+                        slot
+                    };
                     p = p1;
                 }
-                b'L' => p += 1,
+                b'L' => {
+                    if !sec_ok(p, 1, lo, hi) {
+                        return None;
+                    }
+                    // SAFETY: one byte inside the section.
+                    info.lsda_encoding = unsafe { std::ptr::read_unaligned(p as *const u8) };
+                    p += 1;
+                }
                 b'R' => {
                     if !sec_ok(p, 1, lo, hi) {
                         return None;
                     }
                     // SAFETY: one byte inside the section.
-                    return Some(unsafe { std::ptr::read_unaligned(p as *const u8) });
+                    info.fde_encoding = unsafe { std::ptr::read_unaligned(p as *const u8) };
+                    return Some(info);
                 }
                 b'S' | b'B' => {}
                 _ => return None,
@@ -447,7 +524,7 @@ fn parse_cie_fde_encoding(cie_addr: u64, lo: u64, hi: u64) -> Option<u8> {
             }
         }
     }
-    Some(PE_ABSPTR)
+    Some(info)
 }
 
 /// `DW_EH_PE_pcrel`-encoded pointers in `__eh_frame` are decoded against
@@ -479,7 +556,10 @@ pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
     let mut skipped = 0u64;
     let mut ranges_parsed = 0u64;
     let mut ranges_unparsed = 0u64;
-    let mut cie_enc: std::collections::HashMap<u64, u8> = std::collections::HashMap::new();
+    let mut cie_cache: std::collections::HashMap<u64, CieInfo> = std::collections::HashMap::new();
+    let mut personality_cies = 0u64;
+    let mut personality_zero = 0u64;
+    let mut personality_logged = 0u64;
     let walk = eh_frame_visit(addr, size, |entry| {
         if entry.cie_id == 0 {
             // CIE: referenced by its FDEs below; nothing to register.
@@ -497,9 +577,41 @@ pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
             registered += 1;
             // Decode the FDE's pc range for the throw-time coverage
             // check (mirrors libunwind's decodeFDE).
-            let enc = *cie_enc
-                .entry(cie)
-                .or_insert_with(|| parse_cie_fde_encoding(cie, addr, addr + size).unwrap_or(0xff));
+            let parsed_cie = if let Some(info) = cie_cache.get(&cie) {
+                *info
+            } else {
+                let parsed = parse_cie_info(cie, addr, addr + size).unwrap_or(CieInfo {
+                    fde_encoding: 0xff,
+                    lsda_encoding: 0xff,
+                    personality_encoding: 0,
+                    personality_slot: 0,
+                    personality: 0,
+                });
+                if parsed.fde_encoding != 0xff && parsed.personality_encoding != 0 {
+                    personality_cies += 1;
+                    if parsed.personality == 0 {
+                        personality_zero += 1;
+                    }
+                    if personality_logged < 8 {
+                        personality_logged += 1;
+                        i2d64_log::log_info!(
+                            "eh personality CIE {:#x}: enc={:#x} slot={:#x} value={:#x} ({})",
+                            cie,
+                            parsed.personality_encoding,
+                            parsed.personality_slot,
+                            parsed.personality,
+                            if parsed.personality == 0 {
+                                "ZERO - slot not bound"
+                            } else {
+                                "bound"
+                            }
+                        );
+                    }
+                }
+                cie_cache.insert(cie, parsed);
+                parsed
+            };
+            let enc = parsed_cie.fde_encoding;
             let range = if enc == 0xff {
                 None
             } else {
@@ -532,6 +644,11 @@ pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
     );
     i2d64_log::note_eh_registration(line.clone());
     i2d64_log::log_info!("{line}");
+    if personality_cies > 0 {
+        i2d64_log::log_info!(
+            "eh personalities: {personality_cies} CIE(s) with an imported personality, {personality_zero} with a zero slot value"
+        );
+    }
 }
 
 /// Outcome of walking a raw `__eh_frame` stream (the pcrel-encoded
@@ -1048,7 +1165,7 @@ mod tests {
         let mut blob = [0u8; 64];
         // CIE: len32=21, id=0, version=1, aug="zPLR\0", code=1,
         // data=-8 (sleb 0x78), ret=0x1e, augLen=7,
-        // P: enc 0x17 + 4 bytes, L: 0x1b, R: 0x17.
+// P: enc 0x1b + 4 bytes, L: 0x1b, R: 0x1b.
         blob[0..4].copy_from_slice(&21u32.to_le_bytes());
         blob[4..8].copy_from_slice(&0u32.to_le_bytes());
         blob[8] = 1; // version
@@ -1057,10 +1174,10 @@ mod tests {
         blob[15] = 0x78; // dataAlign = -8
         blob[16] = 0x1e; // retAddr
         blob[17] = 7; // augLen
-        blob[18] = 0x17; // P encoding
+        blob[18] = 0x1b; // P encoding (pcrel|sdata4)
         blob[19..23].copy_from_slice(&0i32.to_le_bytes()); // P value
         blob[23] = 0x1b; // L
-        blob[24] = 0x17; // R = fde pointer encoding
+        blob[24] = 0x1b; // R = fde pointer encoding (pcrel|sdata4)
         // FDE at 25: len32=12, id at 29 (= 29 - 0 = cie back-offset),
         // pc_start field at 33 (pcrel|sdata4), pc_range at 37 (sdata4).
         blob[25..29].copy_from_slice(&12u32.to_le_bytes());
@@ -1233,8 +1350,8 @@ mod tests {
         let blob = cie_fde_blob();
         let base = blob.as_ptr() as u64;
         assert_eq!(
-            parse_cie_fde_encoding(base, base, base + blob.len() as u64),
-            Some(0x17)
+            parse_cie_info(base, base, base + blob.len() as u64).map(|info| info.fde_encoding),
+            Some(0x1b)
         );
     }
 
@@ -1248,11 +1365,11 @@ mod tests {
         let rel = (target as i64 - field as i64) as i32;
         blob[33..37].copy_from_slice(&rel.to_le_bytes());
         // SAFETY: blob is a live allocation.
-        let (pc_start, next) = read_encoded_p(field, 0x17, base, base + blob.len() as u64)
+        let (pc_start, next) = read_encoded_p(field, 0x1b, base, base + blob.len() as u64)
             .expect("pcrel sdata4 decodes");
         assert_eq!(pc_start, target);
         assert_eq!(next, base + 37);
-        let (pc_len, end) = read_encoded_p(next, 0x07, base, base + blob.len() as u64)
+        let (pc_len, end) = read_encoded_p(next, 0x0b, base, base + blob.len() as u64)
             .expect("sdata4 range decodes");
         assert_eq!(pc_len, 0x100);
         assert_eq!(end, base + 41);
@@ -1271,7 +1388,7 @@ mod tests {
         blob[12] = 0x1e; // retAddr
         let base = blob.as_ptr() as u64;
         assert_eq!(
-            parse_cie_fde_encoding(base, base, base + blob.len() as u64),
+            parse_cie_info(base, base, base + blob.len() as u64).map(|info| info.fde_encoding),
             Some(PE_ABSPTR)
         );
     }

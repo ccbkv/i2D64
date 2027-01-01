@@ -1,3 +1,53 @@
+## Round 88 — DW_EH_PE constants, personality-slot + Find_FDE diagnostics
+
+The Round 87 run no longer crashes; it ends in the 60 s watchdog. The log
+shows what the forwarded unwinder actually did:
+
+- `HOST std::terminate reached: a forwarded guest C++ exception was not
+  caught by any handler` — the host unwinder found no catch anywhere;
+- no `[eh] personality #…` line at all — the forwarded personality was never
+  invoked (not one frame produced HANDLER_FOUND / INSTALL_CONTEXT). The guest
+  FDEs' personalities were never consulted (or the host unwinder never found
+  a guest FDE);
+- afterwards the guest's terminate handler (Kotlin/Native's, installed via
+  `std::set_terminate` at `+0x10bfbb414`) ran: `std::current_exception()`
+  returned null so it took the no-exception path and then stalled in K/N's
+  shutdown/lock code (main thread makes no more HLE calls); the watchdog
+  ended the session.
+
+Binary inspection of the CIE used by the Kotlin/C++ code: augmentation
+`zPLR`, personality encoding `0x9b` = `DW_EH_PE_indirect|pcrel|sdata4`
+through the GOT slot at `0x11b092608` (bound to `__gxx_personality_v0`),
+LSDA encoding `0x10`, FDE encoding `0x10`.
+
+Found and fixed a real decoder bug in `eh.rs`: the `DW_EH_PE` format
+constants were the old pre-GNU values (`sleb128/sdata2/sdata4/sdata8` =
+0x05..0x08) instead of 0x09..0x0c, so every `sdata4` field (including the
+`0x9b` personality pointer and the FDE ranges of those functions) failed to
+decode - these were the ~307 FDEs reported as "pc-ranges unparsed" (which
+also made `covers_pc` permissive). Constants fixed, SLEB128 now decoded as
+signed, CIE v3 return-address register read as ULEB128
+([eh.rs:283](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L283>)).
+
+New diagnostics for the next run:
+
+- at image load, the first CIEs with an imported personality log their
+  encoding, slot address and the **bound slot value**
+  (`eh personality CIE …: enc=… slot=… value=… (bound / ZERO - slot not
+  bound)`), plus `eh personalities: N CIE(s) …, M with a zero slot value`
+  ([eh.rs:408](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L408>),
+  [eh.rs:598](<E:/Project/i2D64/crates/i2d64-hle/src/eh.rs#L598>));
+- at throw time HLE asks the host unwinder itself
+  `_Unwind_Find_FDE(guest_lr)` and logs the result
+  ([dispatch_pthread.rs:2702](<E:/Project/i2D64/crates/i2d64-hle/src/dispatch_pthread.rs#L2702>)).
+  A zero result means dynamic FDE registration is not visible to the host
+  libunwind; a non-zero result with a zero personality slot means the
+  binding, not the lookup, is at fault.
+
+- Verified with `cargo check -p i2d64-hle --tests --target
+  x86_64-unknown-linux-gnu --offline`; the two affected eh.rs unit tests were
+  updated to the real `0x1b`/`0x0b` encodings.
+
 ## Round 87 — personality/terminate diagnostics, host mapping for fault PCs
 
 The Round 86 build crashes at the same place (SIGILL at `0x6c7c2d2904`,
